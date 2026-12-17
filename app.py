@@ -64,7 +64,10 @@ def save(t, expected, msg, focus=""):
             p=p,
             pages=pages,
             focus=page,
-            alert=msg + " " + action + f" 已生成 Excel 和 PPT，可在第 {page} 页核对。",
+            alert=msg
+            + " "
+            + action
+            + " 已生成 Excel 和 PPT，可切换到「查看架构图」核对。",
             example=False if not focus else ss.example,
         )
     )
@@ -78,8 +81,8 @@ def preview(p):
         f'<text x="920" y="42" font-size="18" font-weight="bold" text-anchor="end" fill="#b67c00">{escape(p["title"])}</text>',
     ]
     for a, b, c, d in p["lines"]:
-        items.append(f'<line x1="{a}" y1="{b}" x2="{c}" y2="{d}" stroke="#b4c0ca"/>')
-    for box in p["boxes"]:
+        items.append(f'<line x1="{a}" y1="{b}" x2="{c}" y2="{d}" stroke="#92a8bb"/>')
+    for box in p["boxes"] + p.get("labels", []):
         x, y, w, h, tx = [box[k] for k in ("x", "y", "w", "h", "tx")]
         bg, edge, ink = COLORS[box["style"]]
         items.append(
@@ -92,7 +95,7 @@ def preview(p):
             )
             pos += size * 1.22
     items.append(
-        f'<text x="36" y="499" font-size="11" fill="#52677D">{escape(p["tip"] or "括号内为参考编制。TBH 和 TBH-P 表示空缺。")}</text></svg>'
+        f'<text x="36" y="499" font-size="11" fill="#52677D">{escape(p["tip"])}</text></svg>'
     )
     st.image(
         "data:image/svg+xml;base64,"
@@ -194,7 +197,7 @@ st.title("组织架构管理")
 if ss.get("example"):
     st.info("当前为虚构示例。请在「导入 Excel」中载入真实名册。")
 st.caption(
-    f"{len(t.rows)} 个组织与岗位节点　·　{len(ss.pages) + 2} 页架构图　·　按任职记录计数，兼任分别列示"
+    f"{len(t.rows)} 个组织与岗位节点　·　{len(ss.pages) + 2} 页架构图　·　按名册状态统计，组织行不计入人数"
 )
 for col, label in zip(st.columns(5), ["在职", "空缺", "待入职", "待离职", "组织"]):
     col.metric("仅组织" if label == "组织" else label, t.counts[label])
@@ -410,7 +413,7 @@ with view:
         "按部门定位",
         nums,
         index=nums.index(focus) if focus in nums else 0,
-        format_func=lambda i: f"第 {i} 页　{allpages[i - 2]['title']}",
+        format_func=lambda i: allpages[i - 2]["title"],
         key="chart" + v,
     )
     preview(ss.pages[page - 2])

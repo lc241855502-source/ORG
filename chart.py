@@ -16,85 +16,6 @@ def batches(items, size):
         yield items[i : i + size]
 
 
-def plan(t):
-    pages = []
-
-    def add(root, groups, summary=False):
-        pages.append((root, groups, summary))
-
-    def visit(node):
-        kids = t.kids[node.id]
-        if not kids:
-            if node == t.root:
-                add(node, [], True)
-            return
-
-        def sub(r):
-            return t.kids[r.id]
-
-        def flat(parent, items):
-            for part in batches(items, 24):
-                add(parent, [(r, []) for r in part], True)
-
-        if not any(sub(r) for r in kids):
-            flat(node, kids)
-            return
-        if node == t.root:
-            for part in batches(kids, 6):
-                add(
-                    node,
-                    [
-                        (r, sub(r) if len(sub(r)) == 1 and not sub(sub(r)[0]) else [])
-                        for r in part
-                    ],
-                )
-            for r in kids:
-                if sub(r) and (len(sub(r)) != 1 or sub(sub(r)[0])):
-                    visit(r)
-            return
-        if len(kids) == 1 and sub(kids[0]) and any(sub(x) for x in sub(kids[0])):
-            flat(node, kids)
-            visit(kids[0])
-            return
-        if any(any(sub(a) for a in sub(r)) for r in kids) and (
-            len(kids) <= 6 or sum(bool(sub(r)) for r in kids) <= len(kids) * 0.75
-        ):
-            flat(node, kids)
-            for r in kids:
-                if sub(r):
-                    visit(r)
-            return
-        groups = []
-        deeper = []
-        for r in kids:
-            children = sub(r)
-            if len(children) > 25 or (
-                len(children) > 6 and any(sub(x) for x in children)
-            ):
-                deeper.append(r)
-                children = []
-            else:
-                deeper.extend(child for child in children if sub(child))
-            groups.append((r, children))
-        blocks = []
-        for g in groups:
-            cost = max(1, math.ceil(len(g[1]) / 5))
-            if not blocks or blocks[-1][0] + cost > 6:
-                blocks.append([0, []])
-            blocks[-1][0] += cost
-            blocks[-1][1].append(g)
-        if len(blocks) > 1:
-            flat(node, kids)
-        for _, b in blocks:
-            if len(blocks) == 1 or any(xs for _, xs in b):
-                add(node, b)
-        for a in deeper:
-            visit(a)
-
-    visit(t.root)
-    return pages
-
-
 def units(s):
     return sum(
         1
@@ -108,238 +29,477 @@ def join(*parts):
     return "  ".join(v for v in parts if v)
 
 
+def duties(n):
+    return n.note.partition("职责：")[2].split("。")[0].strip()
+
+
+def aide(n):
+    return n.kind == "岗位" and n.role.endswith("总经理助理")
+
+
+def overview(t, n):
+    children = t.kids[n.id]
+    staff = [a for a in children if aide(a) and not t.kids[a.id]]
+    major = [a for a in children if a not in staff]
+    return (
+        n.label == "总经理室"
+        and len(staff) <= 1
+        and bool(major)
+        and sum(max(1, math.ceil(len(t.kids[a.id]) / 7)) for a in major) <= 10
+        and all(len(t.kids[a.id]) <= 14 for a in major)
+    )
+
+
+def span(children):
+    return max(1, math.ceil(len(children) / 8))
+
+
+def plan(t):
+    """Plan department groups without creating new people for scope labels."""
+    pages = []
+
+    def visit(n):
+        kids = t.kids[n.id]
+        if not kids:
+            if n == t.root:
+                pages.append((n, [], True))
+            return
+        if overview(t, n):
+            pages.append((n, [(a, t.kids[a.id]) for a in kids], True))
+            for a in kids:
+                if t.kids[a.id]:
+                    visit(a)
+            return
+        if n == t.root or not any(t.kids[a.id] for a in kids):
+            for chunk in batches(kids, 24):
+                pages.append((n, [(a, []) for a in chunk], True))
+            for a in kids:
+                if t.kids[a.id]:
+                    visit(a)
+            return
+
+        # Large branches get their own details. Other children share a grid.
+        groups = []
+        later = []
+        for a in kids:
+            members = t.kids[a.id]
+            if len(members) > 16 or (
+                len(members) > 8 and any(t.kids[m.id] for m in members)
+            ):
+                later.append(a)
+                members = []
+            else:
+                deeper = [m for m in members if t.kids[m.id]]
+                if len(deeper) >= 2 and len(members) <= 8:
+                    later.append(a)
+                else:
+                    later.extend(deeper)
+            groups.append((a, members))
+
+        def pack(items):
+            # Minimize slides, then keep column counts balanced between them.
+            best = [(0, 0, [])]
+            for end in range(1, len(items) + 1):
+                width = 0
+                options = []
+                for start in range(end - 1, max(-1, end - 7), -1):
+                    width += span(items[start][1])
+                    if width > 6:
+                        break
+                    cnt, cost, previous = best[start]
+                    options.append(
+                        (cnt + 1, cost + width**2, previous + [items[start:end]])
+                    )
+                best.append(min(options, key=lambda x: x[:2]))
+            return best[-1][2]
+
+        regions = [g for g in groups if g[0].label.endswith("区")]
+        other = [g for g in groups if g not in regions]
+        if (
+            6 < len(groups) <= 10
+            and sum(bool(m) for a, m in groups) <= 3
+            and all(len(m) <= 1 for a, m in groups)
+        ):
+            # Keep small teams on a single slide with managers directly over their reports.
+            pages.append((n, groups, False))
+            for a in later:
+                visit(a)
+            return
+        if len(regions) > 6 and other and not any(len(m) > 8 for _, m in regions):
+            blocks = pack(regions) + pack(other)
+        else:
+            blocks = pack(groups)
+        for block in blocks:
+            pages.append((n, block, False))
+        for a in later:
+            visit(a)
+
+    visit(t.root)
+    return pages
+
+
 def chart(t):
     pages = plan(t)
-    positions = {}
-    for i, (n, groups, summary) in enumerate(pages, 2):
-        positions.setdefault(n.id, i)
-        if not summary:
-            for g, ch in groups:
-                if ch:
-                    positions.setdefault(g.id, i)
-    result = []
-    for i, (root, groups, summary) in enumerate(pages, 2):
-        boxes = []
-        lines = []
+    result = [
+        _layout_page(t, pages, index, *entry) for index, entry in enumerate(pages, 2)
+    ]
+    assert {b["id"] for p in result for b in p["boxes"]} == set(t.by)
+    return result
 
-        def line(x, y, xx, yy):
-            if abs(x - xx) + abs(y - yy) > 0.01:
-                lines.append((x, y, xx, yy))
 
-        def fork(cx, y, points, y2):
-            if not points:
-                return
+def _layout_page(t, pages, i, root, groups, summary):
+    assistants = []
+    boxes = []
+    labels = []
+    lines = []
+
+    def line(x, y, xx, yy):
+        if abs(x - xx) + abs(y - yy) > 0.01:
+            lines.append((x, y, xx, yy))
+
+    def fork(cx, y, xs, y2, mid=None):
+        if not xs:
+            return
+        if mid is None:
             mid = (y + y2) / 2
-            line(cx, y, cx, mid)
-            line(min([cx] + points), mid, max([cx] + points), mid)
-            for x in points:
-                line(x, mid, x, y2)
+        line(cx, y, cx, mid)
+        line(min([cx] + xs), mid, max([cx] + xs), mid)
+        for x in xs:
+            line(x, mid, x, y2)
 
-        def box(r, x, y, w, h, size, top=False, has=False):
-            # 组织显示原表参考编制。销售岗位保留区域或产品线标签。
-            hc = "14+2" if str(r.hc) == "14+2残疾人" else r.hc
-            cap = f"（{hc}）" if str(hc) != "" else ""
-            flag = r.state if r.state in ("待离职", "待入职") else ""
-            label = r.label + cap
-            note = (
-                f"第 {positions[r.id]} 页"
-                if positions.get(r.id, i) > i and not has
-                else ""
-            )
-            org = r.kind != "岗位"
-            tag = (
-                r.label
-                if (
-                    not org
-                    and (
-                        "-" not in r.label
-                        and r.label not in [r.name, r.role]
-                        and r.label not in r.role
-                    )
-                )
-                else ""
-            )
-            if not r.role and not org:
-                tag = tag or r.label
-            if "兼东北区" in r.note:
-                tag = join(tag, "兼东北区负责人")
-            if org:
-                parts = [label, join(r.name, r.role), join(r.city, flag, note)]
-                if units(parts[1]) > 14:
-                    parts = [
-                        label,
-                        r.name + "  " + r.role.split(" / ")[0],
-                        join(*r.role.split(" / ")[1:], r.city, flag, note),
-                    ]
-            elif tag:
-                parts = [
-                    join(r.name, r.role),
-                    join(tag, r.city if r.city not in tag else "", flag, note),
-                ]
-            else:
-                parts = [join(r.name, r.role), join(r.city, flag, note)]
-            if not org and units(parts[0]) > 11 and r.role:
-                parts = [r.name, r.role, *parts[1:]]
-            if "兼东北区" in r.note and not org:
-                parts = [
-                    join(r.name, r.role),
-                    r.label,
-                    join("兼东北区负责人", r.city, flag),
-                ]
-            parts = [s for s in parts if s]
+    def box(r, cx, y, w, h, *, top=False, compact=False, parts=None, style=None):
+        flag = r.state if r.state in ("待离职", "待入职") else ""
+        org = r.kind != "岗位"
+        hc = "14+2" if str(r.hc) == "14+2残疾人" else r.hc
+        label = r.label + (f"（{hc}）" if str(hc) else "")
+        if not style:
             style = (
                 "root"
                 if top
                 else (
                     "vac"
                     if r.state == "空缺"
-                    else ("pending" if flag else ("unit" if org else "job"))
+                    else "pending"
+                    if flag
+                    else "unit"
+                    if org
+                    else "job"
                 )
             )
-            if top:
-                parts = (
-                    [parts[0], join(*parts[1:])]
-                    if len(parts) > 1 and units(join(*parts[1:])) <= 17
-                    else parts
-                )
-            fs = min(size, h / (len(parts) * 1.32))
-            tx = []
-            for j, s in enumerate(parts):
-                px = min(
-                    fs if j == 0 else fs * 0.93, (w - 10) / max(1, units(s) * 1.055)
-                )
-                tx.append((s, round(px, 2), j == 0))
-            boxes.append(dict(id=r.id, style=style, x=x - w / 2, y=y, w=w, h=h, tx=tx))
-
-        title = "集团组织架构" if root == t.root else root.label
-        siblings = [j for j, (a, b, c) in enumerate(pages, 2) if a == root and not c]
-        if len(siblings) > 1 and i in siblings:
-            title += f"   {siblings.index(i) + 1} / {len(siblings)}"
-        if summary and not root == t.root and siblings:
-            title += "总览"
-        tip = ""
-        if root == t.root:
-            tip = "括号内为参考编制。连线表示组织归属，部分事业部仅有负责人资料。"
-        elif root.label == "总经理室" and "虚线汇报" in root.note:
-            tip = "人力资源、资讯管理和财务负责人另向总经理虚线汇报。"
-        else:
-            notes = []
-            for member in t.rows:
-                if not t.paths[member.id].startswith(t.paths[root.id] + " > "):
-                    continue
-                if not (
-                    member.note.startswith("汇报线")
-                    or member.note.startswith("直接汇报")
-                ):
-                    continue
-                if t.by[member.parent].id != root.id and not any(
-                    g.id == member.parent and ch for g, ch in groups
-                ):
-                    continue
-                notes.append((member.name or member.label) + "  " + member.note)
-            if notes:
-                tip = "。".join(notes)
-            if units(tip) > 62:
-                tip = "部分岗位有额外汇报关系，详见名册备注。"
-        if summary:
-            count = len(groups)
-            cols = (
-                count if count <= 6 else min(6, math.ceil(count / math.ceil(count / 6)))
-            )
-            nrows = math.ceil(count / max(1, cols))
-            rh = 72 if nrows < 4 else 64
-            y0 = 120 if nrows <= 2 else 76
-            y1 = y0 + 115 if nrows <= 2 else y0 + 96
-            box(root, 480, y0, 250, 62, 17, True)
-            if count:
-                sw = min(896 / cols, 235)
-                xs = [480 + (j - (cols - 1) / 2) * sw for j in range(cols)]
-                if nrows == 1:
-                    fork(480, y0 + 62, xs, y1)
-                    for (r, _), x in zip(groups, xs):
-                        box(r, x, y1, sw - 14, rh, 15)
-                else:
-                    starts = [x - sw / 2 + 4 for x in xs]
-                    fork(480, y0 + 62, starts, y1)
-                    for c, base in enumerate(starts):
-                        items = groups[c * nrows : (c + 1) * nrows]
-                        if not items:
-                            continue
-                        step = rh + 12
-                        line(base, y1, base, y1 + (len(items) - 1) * step + rh / 2)
-                        for j, (r, _) in enumerate(items):
-                            y = y1 + j * step
-                            line(base, y + rh / 2, base + 12, y + rh / 2)
-                            box(r, base + 12 + (sw - 24) / 2, y, sw - 24, rh, 14.5)
-        else:
-            spans = [max(1, math.ceil(len(ch) / 5)) for r, ch in groups]
-            maxrows = max(
-                [math.ceil(len(ch) / span) for (_, ch), span in zip(groups, spans)]
-                + [0]
-            )
-            sw = min(912 / sum(spans), 260)
-            y0 = {0: 115, 1: 100, 2: 87, 3: 73, 4: 53, 5: 32}[maxrows]
-            if root == t.root:
-                y0 = 93
-            y1 = y0 + (110 if maxrows < 3 else 92 if maxrows < 5 else 79)
-            gh = 76 if maxrows < 3 else 66 if maxrows < 5 else 59
-            top_h = 60 if maxrows < 5 else 55
-            box(root, 480, y0, 262, top_h, 17, True)
-            x0 = 480 - sum(spans) * sw / 2
-            centers = [
-                x0 + sw * (sum(spans[:j]) + span / 2) for j, span in enumerate(spans)
-            ]
-            fork(480, y0 + top_h, centers, y1)
-            for (r, ch), cx, span in zip(groups, centers, spans):
-                gw = min(span * sw - 14, 242)
-                box(r, cx, y1, gw, gh, 15 if sw >= 175 else 14, has=bool(ch))
-                if not ch:
-                    continue
-                start = y1 + gh
-                y2 = start + (42 if maxrows <= 2 else 25 if maxrows < 5 else 18)
-                height = min(
-                    72 if maxrows <= 2 else 62, (480 - y2 - 7 * (maxrows - 1)) / maxrows
-                )
-                if len(ch) == 1:
-                    line(cx, start, cx, y2)
-                    box(ch[0], cx, y2, gw, height, 14)
-                    continue
-                # 每两列共用一根竖线，分支在框外结束。
-                rows = math.ceil(len(ch) / span)
-                points = []
-                for c in range(0, span, 2):
-                    left = cx - sw * span / 2 + sw * c
-                    twin = c + 1 < span
-                    stem = left + sw if twin else left + 6
-                    points.append(stem)
-                    pack = ch[c * rows : min(c + 2, span) * rows]
-                    step = height + 7
-                    last = math.ceil(len(pack) / (2 if twin else 1)) - 1
-                    line(stem, y2, stem, y2 + last * step + height / 2)
-                    for j, a in enumerate(pack):
-                        y = y2 + (j // (2 if twin else 1)) * step
-                        sign = -1 if twin and j % 2 == 0 else 1
-                        leftedge = stem + sign * 10
-                        bw = sw - (22 if twin else 24)
-                        line(stem, y + height / 2, leftedge, y + height / 2)
-                        box(
-                            a,
-                            leftedge + sign * bw / 2,
-                            y,
-                            bw,
-                            height,
-                            14 if sw >= 166 else 13,
+        if parts is None:
+            if org:
+                parts = [label, join(r.name, r.role), join(r.city, flag)]
+                if compact:
+                    if h <= 34:
+                        who = r.name or r.role.split("  ")[0]
+                        if "（代）" in r.role:
+                            who += "（代）"
+                        parts = [label, join(who, flag)]
+                    else:
+                        parts = [label, join(r.name, r.role, flag)]
+                        if units(parts[1]) > 8.5 and w < 120:
+                            parts = [label, r.name, join(r.role, flag)]
+                if top:
+                    parts = [label, join(r.name, r.role, r.city, flag)]
+            else:
+                tag = (
+                    r.label
+                    if (
+                        not r.role
+                        or (
+                            "-" not in r.label
+                            and r.label not in r.role
+                            and r.label != r.name
                         )
-                fork(cx, start, points, y2)
-        result.append(
-            dict(title=title, root=root.id, boxes=boxes, lines=lines, tip=tip, page=i)
+                    )
+                    else ""
+                )
+                if "兼东北区" in r.note:
+                    tag = join(tag, "兼东北区负责人")
+                parts = [
+                    join(r.name, r.role),
+                    join(tag, r.city if r.city not in tag else "", flag),
+                ]
+                if duties(r):
+                    parts = [join(r.name, r.role, r.city, flag), duties(r)]
+                if compact and units(parts[0]) > 9 and not duties(r):
+                    parts = [r.name, join(r.role, flag)]
+            if (
+                not top
+                and not compact
+                and len(parts) == 2
+                and units(parts[0]) > 12
+                and not duties(r)
+            ):
+                parts = [r.name, r.role, parts[1]]
+        parts = [s for s in parts if s] or [label]
+        fs = min(16 if top else (12.2 if compact else 13.6), h / (1.32 * len(parts)))
+        tx = []
+        for j, s in enumerate(parts):
+            size = min(fs if not j else fs * 0.915, (w - 8) / max(1, units(s) * 1.045))
+            tx.append((s, round(size, 2), not j))
+        boxes.append(
+            {
+                "id": r.id,
+                "style": style,
+                "x": cx - w / 2,
+                "y": y,
+                "w": w,
+                "h": h,
+                "tx": tx,
+            }
         )
-    assert {b["id"] for p in result for b in p["boxes"]} == set(t.by)
-    return result
+
+    def stem(cx, start, items, y, step, width, height, lanes, dx, draw):
+        # A shared vertical spine sits in the gutter, outside all boxes.
+        if not items:
+            return
+        if len(items) == 1:
+            line(cx, start, cx, y)
+            draw(items[0], cx, y)
+            return
+        xs = []
+        for c in range(lanes):
+            twin = lanes == 2
+            x = cx + (c - (lanes - 1) / 2) * dx
+            base = cx if twin else x - dx / 2
+            if base not in xs:
+                xs.append(base)
+            col = items[c::lanes]
+            if c == 0:
+                line(base, y, base, y + (len(col) - 1) * step + height / 2)
+            for row, a in enumerate(col):
+                yy = y + row * step
+                line(
+                    base,
+                    yy + height / 2,
+                    x + (width / 2 if x < base else -width / 2),
+                    yy + height / 2,
+                )
+                draw(a, x, yy)
+        fork(cx, start, xs, y)
+
+    title = "集团组织架构" if root == t.root else root.label
+    multi = sum(a == root for a, _, _ in pages) > 1
+    if not summary and multi:
+        names = [a.label for a, _ in groups if a.kind != "岗位"]
+        if names:
+            title += " · " + (
+                names[0] + "至" + names[-1] if len(names) > 1 else names[0]
+            )
+    if duties(root):
+        title = join(root.name, "业务职责与团队")
+    if groups and all(a.kind == "岗位" for a, _ in groups) and multi:
+        title = root.label + " · " + (groups[0][0].name or groups[0][0].label) + "等"
+    if (
+        len(groups)
+        and not summary
+        and len(groups) < 5
+        and all(a.kind != "岗位" for a, _ in groups)
+        and multi
+        and units(join(*(a.label for a, _ in groups))) < 16
+    ):
+        title = root.label + " · " + "、".join(a.label for a, _ in groups)
+    if overview(t, root):
+        title = root.label + " · 部门与区域"
+        body = [(a, ch) for a, ch in groups if not (aide(a) and not ch)]
+        assistants = [a for a, ch in groups if aide(a) and not ch]
+        widths = [max(1, math.ceil(len(ch) / 7)) for a, ch in body]
+        dx = min(154, 918 / sum(widths))
+        w = min(132, dx - 14)
+        start = 480 - sum(widths) * dx / 2
+        centers = [start + dx * (sum(widths[:j]) + k / 2) for j, k in enumerate(widths)]
+        box(root, 480, 25, 216, 52, top=True)
+        if assistants:
+            a = assistants[0]
+            line(480, 95, 610, 95)
+            box(
+                a,
+                686,
+                76,
+                152,
+                38,
+                parts=[
+                    join(a.name, a.role),
+                    join(a.city, a.state if a.state != "在职" else ""),
+                ],
+                style="assistant" if a.state == "在职" else None,
+            )
+        fork(480, 77, centers, 132, 120)
+        for (a, ch), cx, lanes in zip(body, centers, widths):
+            custom = None
+            if duties(a):
+                custom = [a.name, a.role]
+            elif units(a.label) > 8 and not a.name and not a.role:
+                custom = a.label.replace("暨", "暨|").split("|")
+            box(
+                a,
+                cx,
+                132,
+                dx * lanes - 9,
+                56,
+                compact=True,
+                parts=custom,
+                style="major" if a.state in ("在职", "组织") else None,
+            )
+
+            # Duties without a department are annotations, never staffing rows.
+            def small(n, x, y):
+                if isinstance(n, str):
+                    labels.append(
+                        {
+                            "x": x - w / 2,
+                            "y": y,
+                            "w": w,
+                            "h": 34,
+                            "style": "scope",
+                            "tx": [(n, min(12, (w - 8) / units(n)), True)],
+                        }
+                    )
+                else:
+                    box(n, x, y, w, 34, compact=True)
+
+            extra = [
+                s
+                for s in duties(a).split("、")
+                if s and not any(c.label.startswith(s) for c in ch)
+            ]
+            if len(ch) + len(extra) <= 7 * lanes:
+                stem(cx, 188, extra + ch, 205, 40, w, 34, lanes, dx, small)
+            else:
+                stem(cx, 188, ch, 205, 40, w, 34, lanes, dx, small)
+    elif duties(root) and len(groups) == 1 and 0 < len(groups[0][1]) <= 6:
+        # Keep all areas of responsibility on one level above their team.
+        a, team = groups[0]
+        work = [s for s in duties(root).split("、") if s and not a.label.startswith(s)]
+        work = work[:4]
+        box(
+            root,
+            480,
+            70,
+            254,
+            52,
+            top=True,
+            parts=[join(root.name, root.role), root.city],
+        )
+        xs = [480 + (k - len(work) / 2) * 162 for k in range(len(work) + 1)]
+        fork(480, 122, xs, 173)
+        for x, s in zip(xs, work):
+            labels.append(
+                {
+                    "x": x - 66,
+                    "y": 173,
+                    "w": 132,
+                    "h": 54,
+                    "style": "scope",
+                    "tx": [(s, min(14, 118 / units(s)), True)],
+                }
+            )
+        box(a, xs[-1], 173, 132, 54)
+        members = [480 + (k - (len(team) - 1) / 2) * 152 for k in range(len(team))]
+        fork(xs[-1], 227, members, 307)
+        for m, x in zip(team, members):
+            box(m, x, 307, 132, 39)
+    elif summary:
+        count = len(groups)
+        cols = max(1, math.ceil(count / max(1, math.ceil(count / 6))))
+        rows = math.ceil(count / cols)
+        dx = min(174, 912 / cols)
+        y0 = 118 if rows <= 1 else 85
+        box(root, 480, y0, 254, 56, top=True)
+        y = y0 + 113
+        xs = [480 + (j - (cols - 1) / 2) * dx for j in range(cols)]
+        if rows <= 1:
+            fork(480, y0 + 56, xs if count else [], y)
+            for (a, _), cx in zip(groups, xs):
+                box(a, cx, y, 132, 54 if a.kind != "岗位" else 39)
+        else:
+            bases = [cx - dx / 2 for cx in xs]
+            fork(480, y0 + 56, bases, y)
+            for j, cx in enumerate(xs):
+                items = groups[j::cols]
+                line(bases[j], y, bases[j], y + (len(items) - 1) * 69 + 27)
+                for z, (a, _) in enumerate(items):
+                    h = 39 if a.kind == "岗位" else 54
+                    cy = y + 27 + 69 * z
+                    line(bases[j], cy, cx - 66, cy)
+                    box(a, cx, cy - h / 2, 132, h)
+    elif len(groups) > 6:
+        # Two shelves fed from the same trunk through the centre gutter.
+        split = 2 * math.ceil(len(groups) / 4)
+        top_row = groups[:split]
+        bottom_row = groups[split:]
+        box(root, 480, 42, 254, 50, top=True)
+        for row, yy in [(top_row, 143), (bottom_row, 340)]:
+            half = math.ceil(len(row) / 2)
+            xs = [480 + (k - half + 0.5) * 152 for k in range(len(row))]
+            fork(480, 92 if yy == 143 else 121, xs, yy, 121 if yy == 143 else 311)
+            for (a, ch), cx in zip(row, xs):
+                h = 39 if a.kind == "岗位" else 54
+                box(a, cx, yy, 132, h)
+                if ch:
+                    line(cx, yy + h, cx, yy + 86)
+                    box(ch[0], cx, yy + 86, 132, 39)
+    else:
+        spans = [span(ch) for a, ch in groups]
+        rows = max([math.ceil(len(ch) / k) for (_, ch), k in zip(groups, spans)] + [0])
+        dx = min(174, 912 / sum(spans))
+        step = 47 if rows <= 6 else (45 if rows == 7 else 42)
+        h = 39
+        y0 = {8: 20, 7: 29, 6: 42, 5: 59, 4: 70, 3: 82, 2: 92, 1: 102, 0: 115}[rows]
+        y1 = y0 + (64 if rows == 8 else 70 if rows == 7 else 88)
+        y2 = y1 + (64 if rows == 8 else 68 if rows == 7 else 77)
+        box(root, 480, y0, 254, 50, top=True)
+        centers = [
+            480 + dx * (sum(spans[:j]) + k / 2 - sum(spans) / 2)
+            for j, k in enumerate(spans)
+        ]
+        fork(480, y0 + 50, centers, y1)
+        for (a, ch), cx, k in zip(groups, centers, spans):
+            hh = 54 if a.kind != "岗位" else 39
+            box(a, cx, y1, 132, hh)
+
+            def standard(n, x, y):
+                box(n, x, y, 132, h)
+
+            stem(cx, y1 + hh, ch, y2, step, 132, h, k, dx, standard)
+    shown = {b["id"] for b in boxes}
+    notes = [
+        join(n.name or n.label, n.note.split("。")[0])
+        for n in t.rows
+        if n.id in shown and n.note.startswith(("直接汇报", "汇报线")) and n != root
+    ]
+    tip = "。".join(notes)
+    if units(tip) > 64:
+        tip = "其他汇报关系详见名册备注。"
+    if root == t.root:
+        tip = "连线表示组织归属。"
+    if labels:
+        tip = "浅金色框表示职责范围。"
+
+    if (
+        assistants
+        and root.name
+        and assistants[0].state == "在职"
+        and root.state == "在职"
+    ):
+        tip = join(assistants[0].name + "为" + root.name + "的直属助理。", tip)
+    return {
+        "title": title,
+        "root": root.id,
+        "boxes": boxes,
+        "labels": labels,
+        "lines": lines,
+        "tip": tip,
+        "page": i,
+    }
 
 
 COLORS = {
     "root": ("E9B001", None, "FFFFFF"),
+    "scope": ("FFF6DC", "E3C677", "805411"),
+    "major": ("DAE8F1", "A8BDCE", "163F58"),
+    "assistant": ("E5F3EE", "71A892", "125643"),
     "unit": ("EFF4F9", "B9CBDF", "304863"),
     "job": ("F8FAFC", "C5D3E5", "344761"),
     "vac": ("E1FAE9", "57C88D", "13603F"),
@@ -374,7 +534,7 @@ def shape(num, x, y, w, h, tx, style, id="", align="ctr"):
 
 
 def connection(num, x, y, u, v):
-    return f'<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="{num}" name="连线 {num}"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr>{transform(min(x, u), min(y, v), abs(x - u), abs(y - v))}<a:prstGeom prst="line"><a:avLst/></a:prstGeom><a:ln w="10500">{solid("B4C0CA")}</a:ln></p:spPr></p:cxnSp>'
+    return f'<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="{num}" name="连线 {num}"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr>{transform(min(x, u), min(y, v), abs(x - u), abs(y - v))}<a:prstGeom prst="line"><a:avLst/></a:prstGeom><a:ln w="10500">{solid("92A8BB")}</a:ln></p:spPr></p:cxnSp>'
 
 
 def ppt(t, pages=None):
@@ -472,7 +632,7 @@ def ppt(t, pages=None):
                         25,
                         [
                             (
-                                p["tip"] or "括号内为参考编制。TBH 和 TBH-P 表示空缺。",
+                                p["tip"],
                                 11.4,
                                 0,
                             )
@@ -481,20 +641,11 @@ def ppt(t, pages=None):
                         align="l",
                     )
                 )
-                items.append(
-                    shape(
-                        5,
-                        835,
-                        482,
-                        85,
-                        25,
-                        [(f"{i:02d} / {len(pages) + 2:02d}", 12, 1)],
-                        "footer",
-                        align="r",
-                    )
-                )
                 items.extend(connection(j, *ln) for j, ln in enumerate(p["lines"], 10))
-                items.extend(shape(j, **b) for j, b in enumerate(p["boxes"], 1000))
+                items.extend(
+                    shape(j, **b)
+                    for j, b in enumerate(p["boxes"] + p.get("labels", []), 1000)
+                )
             wrapper = E.fromstring(
                 (f'<x xmlns:p="{P}" xmlns:a="{A}">' + "".join(items) + "</x>").encode()
             )
