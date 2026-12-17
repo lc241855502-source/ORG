@@ -1,0 +1,454 @@
+"""科林集团组织架构维护工具。启动命令见使用说明。"""
+
+import base64
+import hashlib
+import uuid
+from datetime import datetime, timedelta, timezone
+from html import escape
+from zipfile import ZipFile
+
+import streamlit as st
+
+from chart import COLORS, chart, ppt
+from roster import BASE, TEMPLATE, change, parse, read, workbook
+
+st.set_page_config(page_title="科林集团 · 组织架构", layout="wide")
+st.markdown(
+    """<style>
+.block-container{max-width:1300px;padding-top:3.2rem;padding-bottom:3rem}
+header[data-testid=stHeader]{background:transparent}
+h1,h2,h3{letter-spacing:0!important}
+div[data-testid="stMetricValue"]{font-size:1.85rem;font-weight:600;color:#25435a}
+div[data-testid="stMetricLabel"] p{color:#586a78}
+div[data-testid="stSidebar"]{background:#f3f6f8}
+.stApp{color:#203c50}
+</style>""",
+    unsafe_allow_html=True,
+)
+ss = st.session_state
+
+
+def version():
+    return datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S.%f")
+
+
+def export(t):
+    pages = chart(t)
+    return workbook(t), ppt(t, pages), pages
+
+
+def save(t, expected, msg, focus=""):
+    x, p, pages = export(t)
+    if read(x).rows != t.rows:
+        raise ValueError("名册回读不一致，请检查格式。")
+    if ss.current != expected:
+        st.error("当前版本已变更，请重新核对。")
+        st.stop()
+    stamp = version()
+    ss.current = stamp
+    ss.history[stamp] = x
+    while len(ss.history) > 10:
+        del ss.history[next(iter(ss.history))]
+    ss.tree = t
+    ss.x, ss.p, ss.pages = x, p, pages
+    ss.pop("draft", None)
+    page = next(
+        (
+            p["page"]
+            for p in reversed(pages)
+            if any(b["id"] == focus for b in p["boxes"])
+        ),
+        2,
+    )
+    st.session_state.alert = (
+        msg + f" 已生成 Excel 和 PPT，请及时下载。可在「查看架构图」第 {page} 页核对。"
+    )
+    st.session_state.focus = page
+    st.rerun()
+
+
+def preview(p):
+    with ZipFile(BASE / "assets" / "theme.pptx") as z:
+        bg = base64.b64encode(z.read("ppt/media/image2.jpeg")).decode("ascii")
+    items = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" style="background:white;font-family:Microsoft YaHei,Noto Sans CJK SC,sans-serif"><image href="data:image/jpeg;base64,{bg}" width="960" height="540"/>',
+        f'<text x="920" y="42" font-size="18" font-weight="bold" text-anchor="end" fill="#b67c00">{escape(p["title"])}</text>',
+    ]
+    for a, b, c, d in p["lines"]:
+        items.append(f'<line x1="{a}" y1="{b}" x2="{c}" y2="{d}" stroke="#b4c0ca"/>')
+    for box in p["boxes"]:
+        x, y, w, h, tx = [box[k] for k in ("x", "y", "w", "h", "tx")]
+        bg, edge, ink = COLORS[box["style"]]
+        items.append(
+            f'<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="#{bg}" stroke="#{edge or bg}"/>'
+        )
+        pos = y + (h - sum(v[1] * 1.22 for v in tx)) / 2
+        for label, size, bold in tx:
+            items.append(
+                f'<text x="{x + w / 2}" y="{pos + size}" text-anchor="middle" font-size="{size}" font-weight="{700 if bold else 400}" fill="#{ink}">{escape(label)}</text>'
+            )
+            pos += size * 1.22
+    items.append(
+        f'<text x="36" y="499" font-size="11" fill="#52677D">{escape(p["tip"] or "括号内为参考编制。TBH 和 TBH-P 表示空缺。")}</text></svg>'
+    )
+    st.image(
+        "data:image/svg+xml;base64,"
+        + base64.b64encode("".join(items).encode()).decode(),
+        width="stretch",
+    )
+
+
+if "tree" not in ss:
+    st.title("科林集团组织架构管理")
+    st.write("上传名册后，即可预览架构图、登记入离职，并生成新版 Excel 和 PowerPoint。")
+    st.info(
+        "名册由当前 Streamlit 服务器处理，应用仅在本次会话保留数据。刷新或关闭前请下载最新版 Excel。"
+    )
+    incoming = st.file_uploader(
+        "选择组织名册或原路径版 Excel", type=["xlsx"], key="start_upload"
+    )
+    example = st.button("试用虚构示例", disabled=incoming is not None)
+    if incoming is not None or example:
+        try:
+            initial = read(
+                incoming.getvalue() if incoming is not None else TEMPLATE.read_bytes()
+            )
+            x, p, pages = export(initial)
+            if read(x).rows != initial.rows:
+                raise ValueError("名册回读不一致，请核对格式。")
+        except ValueError as exc:
+            st.error(str(exc))
+            st.stop()
+        except Exception:
+            st.error("不能读取该文件，请确认使用的是未加密的标准名册或原路径版 xlsx。")
+            st.stop()
+        ss.current = version()
+        ss.history = {ss.current: x}
+        ss.tree = initial
+        ss.x, ss.p, ss.pages = x, p, pages
+        ss.example = example
+        st.rerun()
+    st.stop()
+v = ss.current
+t = ss.tree
+with st.sidebar:
+    st.markdown("### 科林集团")
+    st.caption("当前数据版本")
+    st.write(v[:19] + "（北京时间）")
+    st.download_button(
+        "下载 Excel 名册",
+        ss.x,
+        "科林集团组织名册.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        width="stretch",
+        type="primary",
+        on_click="ignore",
+    )
+    st.download_button(
+        "下载 PowerPoint",
+        ss.p,
+        "科林集团组织架构图.pptx",
+        mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        width="stretch",
+        on_click="ignore",
+    )
+    st.divider()
+    st.markdown("#### 本次会话的版本")
+    ver = st.selectbox(
+        "选择历史版本", list(reversed(ss.history)), label_visibility="collapsed"
+    )
+    st.download_button(
+        "下载该版名册",
+        ss.history[ver],
+        ver.replace(":", "-") + ".xlsx",
+        on_click="ignore",
+    )
+    st.caption("会话内最多保留最近 10 版。要恢复以前的版本，请下载并重新导入。")
+    st.divider()
+    st.warning("关闭或刷新前请下载最新 Excel。")
+    if st.button("结束并清空本次会话"):
+        ss.clear()
+        st.rerun()
+
+st.title("组织架构管理")
+if ss.get("example"):
+    st.info("当前为虚构示例。请在「导入 Excel」中载入真实名册。")
+st.caption(
+    f"{len(t.rows)} 个组织与岗位节点　·　{len(ss.pages) + 2} 页架构图　·　按任职记录计数，兼任分别列示"
+)
+for col, label in zip(st.columns(5), ["在职", "空缺", "待入职", "待离职", "组织"]):
+    col.metric("仅组织" if label == "组织" else label, t.counts[label])
+if "alert" in ss:
+    st.success(ss.pop("alert"))
+edit, view, find, upload = st.tabs(["登记变动", "查看架构图", "查询名册", "导入 Excel"])
+
+
+def label(k):
+    r = t.by[k]
+    return "  ·  ".join(x for x in [k, t.paths[k], r.role, r.city, r.name] if x)
+
+
+def handle():
+    with st.form("entry" + v):
+        text = st.text_input(
+            "输入一条已生效的入职或离职消息",
+            placeholder="例如「张三入职了」或「张三入职人力资源部，担任专员，地点上海」",
+            max_chars=150,
+        )
+        go = st.form_submit_button("识别变动", type="primary")
+    if go:
+        ss.pop("draft", None)
+        try:
+            ss.draft = (text, parse(text, t), uuid.uuid4().hex)
+        except ValueError as err:
+            st.warning(str(err))
+    if "draft" not in ss:
+        st.caption(
+            "按回车识别。每次处理一条，确认后才保存。离职会把岗位留为空缺，并保留下属关系。"
+        )
+        if t.log:
+            st.markdown("#### 最近登记")
+            st.dataframe(
+                [
+                    dict(
+                        zip(
+                            [
+                                "时间",
+                                "类型",
+                                "编号",
+                                "节点",
+                                "原姓名",
+                                "新姓名",
+                                "原状态",
+                                "新状态",
+                            ],
+                            a[:8],
+                        )
+                    )
+                    for a in t.log[-8:][::-1]
+                ],
+                hide_index=True,
+                width="stretch",
+            )
+        return
+    text, (action, name, ident, hint, job, city), uid = ss.draft
+    left, right = st.columns([6, 1])
+    left.markdown("#### 核对变动")
+    if right.button("取消", key=uid + "cancel"):
+        ss.pop("draft", None)
+        st.rerun()
+    st.write("已识别", name, " · ", action)
+    st.caption("待确认的原句　" + text)
+    if action == "离职":
+        opts = [
+            r.id for r in t.rows if r.name == name and r.state in ("在职", "待离职")
+        ]
+        if ident:
+            opts = [k for k in opts if k == ident]
+        if not opts:
+            st.warning("未找到对应的在职记录，请在查询名册中核对姓名或编号。")
+            return
+        if len(opts) > 1:
+            st.warning(
+                "此姓名对应多个岗位。本次只更新选中的一条，如有兼任，请逐一核对。"
+            )
+        target = st.selectbox(
+            "离职岗位",
+            opts,
+            format_func=label,
+            index=0 if len(opts) == 1 else None,
+            key=uid + "off",
+        )
+        if not target:
+            return
+        old = t.by[target]
+        st.info(
+            f"{name} → TBH　　{old.state} → 空缺　　保留 {len(t.kids[target])} 个直接下级节点"
+        )
+        if old.note:
+            st.caption("原备注将留在历史版本中。请核对仍适用的信息并填入下方备注。")
+        role, place = "", ""
+    else:
+        known = [
+            r.id for r in t.rows if r.name == name and r.state in ("在职", "待离职")
+        ]
+        if known:
+            st.warning("已存在同名在职记录。请确认不是重复登记。")
+            if not st.checkbox("已核实为同名人员或新增兼任", key=uid + "dup"):
+                return
+        opts = [
+            r.id
+            for r in t.rows
+            if r.state == "空缺" or (r.state == "待入职" and r.name == name)
+        ]
+        if ident:
+            opts = [k for k in opts if k == ident]
+
+        def score(k):
+            r = t.by[k]
+            return (
+                100 * (r.state == "待入职")
+                + 10 * bool(hint and t.paths[k].startswith(t.paths[hint] + " > "))
+                + 3 * bool(job and job == r.role)
+                + bool(city and city == r.city)
+            )
+
+        opts.sort(key=score, reverse=True)
+        add = (
+            st.radio(
+                "入职方式",
+                ["填补空缺或确认待入职", "新增岗位"],
+                horizontal=True,
+                key=uid + "mode",
+            )
+            == "新增岗位"
+        )
+        if add:
+            action = "新增"
+            opts = [r.id for r in t.rows if r.kind != "岗位" or t.kids[r.id]]
+            preferred = ident or hint
+        else:
+            preferred = ident or next(
+                (k for k in opts if t.by[k].state == "待入职"), None
+            )
+            if not opts:
+                st.warning("没有匹配的空缺。请核对编号，或选新增岗位。")
+        target = st.selectbox(
+            "直属上级" if add else "选择岗位，可搜索部门、职务或编号",
+            opts,
+            index=opts.index(preferred) if preferred in opts else None,
+            format_func=label,
+            key=uid + action,
+            placeholder="输入关键词筛选",
+        )
+        if not target:
+            return
+        old = None if add else t.by[target]
+        if old and old.note:
+            st.caption("原备注　" + old.note)
+        c1, c2 = st.columns(2)
+        role = c1.text_input(
+            "职务",
+            job or (old.role if old else ""),
+            key=uid + target + action + "role",
+            max_chars=40,
+        ).strip()
+        place = c2.text_input(
+            "工作地点",
+            city or (old.city if old else ""),
+            key=uid + target + action + "city",
+            max_chars=40,
+        ).strip()
+        if not role and (add or (old and old.kind == "岗位")):
+            st.info("请补充职务后再确认。")
+        st.info(
+            f"{old.name if old else '新岗位'} → {name}　　{old.state if old else '新增'} → 在职　　{role}　{place}"
+        )
+    note = st.text_input(
+        "更新后备注（可选）",
+        value=old.note if old and old.kind != "岗位" else "",
+        key=uid + target + action + "note",
+    ).strip()
+    a, _ = st.columns([1, 3])
+    if a.button(
+        "确认并生成文件",
+        type="primary",
+        key=uid + "save",
+        disabled=(action != "离职" and not role and (not old or old.kind == "岗位")),
+    ):
+        try:
+            updated, r = change(t, action, name, target, role, place, text, note)
+            save(updated, v, f"{name} 的{action}已登记，岗位编号 {r.id}。", r.id)
+        except ValueError as err:
+            st.error(str(err))
+
+
+with edit:
+    handle()
+with view:
+    allpages = ss.pages
+    nums = [p["page"] for p in allpages]
+    focus = ss.get("focus", 2)
+    page = st.selectbox(
+        "按部门定位",
+        nums,
+        index=nums.index(focus) if focus in nums else 0,
+        format_func=lambda i: f"第 {i} 页　{allpages[i - 2]['title']}",
+        key="chart" + v,
+    )
+    preview(ss.pages[page - 2])
+    st.caption(
+        "浅绿色表示空缺，浅黄色表示待入职或待离职。括号数字沿用参考编制，金色框为本页上级。"
+    )
+with find:
+    q = st.text_input("按姓名、部门、地点或编号搜索").strip().lower()
+    states = st.multiselect("状态筛选", ["在职", "空缺", "待入职", "待离职", "组织"])
+    hits = [
+        r
+        for r in t.rows
+        if (not states or r.state in states)
+        and q in " ".join([r.name, r.id, r.city, r.role, t.paths[r.id]]).lower()
+    ]
+    st.caption(f"找到 {len(hits)} 条记录")
+    st.dataframe(
+        [
+            {
+                "编号": r.id,
+                "姓名": r.name,
+                "职务": r.role,
+                "状态": r.state,
+                "地点": r.city,
+                "组织路径": t.paths[r.id],
+                "备注": r.note,
+            }
+            for r in hits
+        ],
+        width="stretch",
+        hide_index=True,
+    )
+with upload:
+    st.markdown("#### 用 Excel 批量更新")
+    st.write(
+        "下载当前名册，修改后在这里导入。系统会校验编号、上下级和状态，并重新绘图。"
+    )
+    st.caption(
+        "支持简表和原路径版。读取名册标准列及简表变动记录，其他页和自定义格式请另行保存。导入会生成完整新版本。"
+    )
+    up = st.file_uploader("上传 xlsx", type=["xlsx"], key="upload" + v)
+    if up:
+        try:
+            other = read(up.getvalue())
+            chart(other)
+            diff = [k for k, r in other.by.items() if t.by.get(k) != r]
+            removed = set(t.by) - set(other.by)
+            st.write(
+                f"导入后共 {len(other.rows)} 个节点，其中新增或修改 {len(diff)} 个，移除 {len(removed)} 个。"
+            )
+            if diff or removed:
+                st.dataframe(
+                    [
+                        {
+                            "编号": k,
+                            "原姓名": getattr(t.by.get(k), "name", ""),
+                            "新姓名": getattr(other.by.get(k), "name", ""),
+                            "原路径": t.paths.get(k, ""),
+                            "新路径": other.paths.get(k, ""),
+                        }
+                        for k in diff + sorted(removed)
+                    ],
+                    hide_index=True,
+                    width="stretch",
+                )
+            if len(other.log) < len(t.log):
+                st.warning("导入文件的操作日志比当前版本少，旧日志可在历史版本中查看。")
+            if st.button(
+                "确认导入并生成文件",
+                type="primary",
+                key=hashlib.sha256(up.getvalue()).hexdigest(),
+            ):
+                ss.example = False
+                save(other, v, "已导入新名册。")
+        except ValueError as err:
+            st.error(str(err))
+        except Exception:
+            st.error("无法读取此文件，请检查表格格式和数据。")

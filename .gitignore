@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.log
+*.zip
+.DS_Store
+.env*
+.streamlit/secrets.toml
+.venv/
+venv/
+data/
+uploads/
+*.xls*
+*.ppt*
+!assets/example.xlsx
+!assets/theme.pptx
