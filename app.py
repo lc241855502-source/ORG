@@ -10,6 +10,7 @@ from zipfile import ZipFile
 import streamlit as st
 
 from chart import COLORS, chart, ppt
+from persistence import commit, confirmation, start
 from roster import BASE, TEMPLATE, change, parse, read, workbook
 
 st.set_page_config(page_title="科林集团 · 组织架构", layout="wide")
@@ -44,14 +45,6 @@ def save(t, expected, msg, focus=""):
     if ss.current != expected:
         st.error("当前版本已变更，请重新核对。")
         st.stop()
-    stamp = version()
-    ss.current = stamp
-    ss.history[stamp] = x
-    while len(ss.history) > 10:
-        del ss.history[next(iter(ss.history))]
-    ss.tree = t
-    ss.x, ss.p, ss.pages = x, p, pages
-    ss.pop("draft", None)
     page = next(
         (
             p["page"]
@@ -60,11 +53,21 @@ def save(t, expected, msg, focus=""):
         ),
         2,
     )
-    st.session_state.alert = (
-        msg + f" 已生成 Excel 和 PPT，请及时下载。可在「查看架构图」第 {page} 页核对。"
+    action = (
+        "正式名册已加密保存。" if "vault_key" in ss else "本次修改尚未保存为正式名册。"
     )
-    st.session_state.focus = page
-    st.rerun()
+    commit(
+        dict(
+            current=version(),
+            tree=t,
+            x=x,
+            p=p,
+            pages=pages,
+            focus=page,
+            alert=msg + " " + action + f" 已生成 Excel 和 PPT，可在第 {page} 页核对。",
+            example=False if not focus else ss.example,
+        )
+    )
 
 
 def preview(p):
@@ -98,12 +101,22 @@ def preview(p):
     )
 
 
+start(export)
 if "tree" not in ss:
     st.title("科林集团组织架构管理")
     st.write("上传名册后，即可预览架构图、登记入离职，并生成新版 Excel 和 PowerPoint。")
-    st.info(
-        "名册由当前 Streamlit 服务器处理，应用仅在本次会话保留数据。刷新或关闭前请下载最新版 Excel。"
-    )
+    if ss.get("temporary"):
+        st.warning("浏览器存储不可用，仅本次会话有效，请下载备份。")
+    else:
+        st.info("首次上传后请核对并确认第一版。以后解锁即可继续，无需重复上传。")
+        st.caption(
+            "文件由 Streamlit 服务器处理。"
+            + (
+                "正式版将加密保存在本浏览器，请勿使用无痕窗口。"
+                if ss.mode == "browser"
+                else "正式版将加密保存到已配置的私有仓库。"
+            )
+        )
     incoming = st.file_uploader(
         "选择组织名册或原路径版 Excel", type=["xlsx"], key="start_upload"
     )
@@ -165,8 +178,15 @@ with st.sidebar:
     )
     st.caption("会话内最多保留最近 10 版。要恢复以前的版本，请下载并重新导入。")
     st.divider()
-    st.warning("关闭或刷新前请下载最新 Excel。")
-    if st.button("结束并清空本次会话"):
+    if "vault_key" in ss:
+        st.success(
+            "正式名册 · "
+            + ("本浏览器已加密保存" if ss.mode == "browser" else "已同步至私有仓库")
+        )
+        st.caption("请定期下载 Excel 备份。下载的文件未加密。")
+    else:
+        st.warning("尚未保存正式版，关闭前请确认或下载备份。")
+    if st.button("锁定并退出" if "vault_key" in ss else "结束并清空本次会话"):
         ss.clear()
         st.rerun()
 
@@ -180,6 +200,9 @@ for col, label in zip(st.columns(5), ["在职", "空缺", "待入职", "待离�
     col.metric("仅组织" if label == "组织" else label, t.counts[label])
 if "alert" in ss:
     st.success(ss.pop("alert"))
+confirmation()
+if "vault_key" in ss:
+    st.caption("已解锁正式名册。每次确认变动后自动保存，离开时请锁定。")
 edit, view, find, upload = st.tabs(["登记变动", "查看架构图", "查询名册", "导入 Excel"])
 
 
@@ -192,7 +215,7 @@ def handle():
     with st.form("entry" + v):
         text = st.text_input(
             "输入一条已生效的入职或离职消息",
-            placeholder="例如「张三入职了」或「张三入职人力资源部，担任专员，地点上海」",
+            placeholder="例如「新增张三，部门人力资源部，岗位专员，地点上海」或「李四离职了」",
             max_chars=150,
         )
         go = st.form_submit_button("识别变动", type="primary")
@@ -294,11 +317,26 @@ def handle():
             )
 
         opts.sort(key=score, reverse=True)
+        pending = [k for k in opts if t.by[k].state == "待入职"]
+        matches = [
+            k
+            for k in opts
+            if hint and job and score(k) >= 13 and (not city or city == t.by[k].city)
+        ]
+        prefer_new = bool(
+            hint
+            and job
+            and not ident
+            and not pending
+            and not matches
+            and any(word in text for word in ("增加", "新增", "添加"))
+        )
         add = (
             st.radio(
                 "入职方式",
                 ["填补空缺或确认待入职", "新增岗位"],
                 horizontal=True,
+                index=int(prefer_new),
                 key=uid + "mode",
             )
             == "新增岗位"
@@ -308,9 +346,8 @@ def handle():
             opts = [r.id for r in t.rows if r.kind != "岗位" or t.kids[r.id]]
             preferred = ident or hint
         else:
-            preferred = ident or next(
-                (k for k in opts if t.by[k].state == "待入职"), None
-            )
+            candidates = pending or matches
+            preferred = ident or (candidates[0] if len(candidates) == 1 else None)
             if not opts:
                 st.warning("没有匹配的空缺。请核对编号，或选新增岗位。")
         target = st.selectbox(
@@ -351,7 +388,7 @@ def handle():
     ).strip()
     a, _ = st.columns([1, 3])
     if a.button(
-        "确认并生成文件",
+        "确认变动并保存" if "vault_key" in ss else "确认并生成文件",
         type="primary",
         key=uid + "save",
         disabled=(action != "离职" and not role and (not old or old.kind == "岗位")),
@@ -441,12 +478,13 @@ with upload:
                 )
             if len(other.log) < len(t.log):
                 st.warning("导入文件的操作日志比当前版本少，旧日志可在历史版本中查看。")
+            if "vault_key" in ss:
+                st.warning("确认导入会替换当前正式名册，包括变动记录。请先备份。")
             if st.button(
-                "确认导入并生成文件",
+                "确认替换正式名册并保存" if "vault_key" in ss else "确认导入并生成文件",
                 type="primary",
                 key=hashlib.sha256(up.getvalue()).hexdigest(),
             ):
-                ss.example = False
                 save(other, v, "已导入新名册。")
         except ValueError as err:
             st.error(str(err))

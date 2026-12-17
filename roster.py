@@ -240,6 +240,26 @@ def parse(text, t):
         raise ValueError(
             "请只登记已经生效的一项变动。未来变动请在 Excel 中标为待入职或待离职。"
         )
+    # 把单人增减的常见说法转换成入职、离职句式，再走原有核对流程。
+    if not re.search(r"入职|离职|已离开|加入", s):
+        matched = re.fullmatch(
+            r"(?:请帮我|麻烦|请)?(增加|新增|减少|减员|移除|添加)(?:一名|一位)?(?:员工|同事|人员)?[：: ]*([^，,。]+)(.*)",
+            s,
+        )
+        if matched:
+            verb, person, detail = matched.groups()
+            action = "离职" if verb in ("减少", "减员", "移除") else "入职"
+            if re.search(r"和|以及|一起|还有|、|跟", person) and not any(
+                r.name == person for r in t.rows
+            ):
+                raise ValueError("一次请只登记一人。")
+            if (
+                action == "离职"
+                and detail
+                and not re.fullmatch(r"[,，]\s*(?:编号)?[Nn]\d+", detail)
+            ):
+                raise ValueError("请只写一位离职者的姓名，可附上岗位编号。")
+            s = person.strip() + action + detail
     verbs = re.findall("入职|离职|已离开|加入", s)
     if len(verbs) != 1:
         raise ValueError("一次请写一人，例如「张三入职了」或「张三离职了」。")
@@ -256,6 +276,10 @@ def parse(text, t):
         raise ValueError("未找到该编号。")
     name = start or re.split("[，,、 ]", rest)[0]
     name = re.sub(r"N\d+|[（）()，,：:]", "", name, flags=re.I).strip()
+    if re.search(r"和|以及|还有|、|跟", start) and not any(
+        r.name == name for r in t.rows
+    ):
+        raise ValueError("一次请只登记一人。")
     if action == "离职" or not start:
         matches = {
             r.name
@@ -306,7 +330,9 @@ def parse(text, t):
         for r in t.rows
         if r.label and r.label in s and r.label != name and r.kind != "岗位"
     ]
-    hint = max(hints, key=lambda r: len(r.label)).id if hints else ""
+    longest = max((len(r.label) for r in hints), default=0)
+    exact = [r for r in hints if len(r.label) == longest]
+    hint = exact[0].id if len(exact) == 1 else ""
     return action, name, ident, hint, role[1] if role else "", place
 
 
