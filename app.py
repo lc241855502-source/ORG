@@ -154,7 +154,7 @@ with st.sidebar:
     st.download_button(
         "下载 Excel 名册",
         ss.x,
-        "科林集团组织名册.xlsx",
+        "科林集团人员名册_九列版.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         width="stretch",
         type="primary",
@@ -449,10 +449,10 @@ with find:
 with upload:
     st.markdown("#### 用 Excel 批量更新")
     st.write(
-        "只需编辑「人员名册」的六列。新增人员在表尾填写，部门或组和状态可下拉选择。离职时保留原行，选「离职」移除人员，选「空缺」保留岗位。"
+        "只需编辑「人员名册」的九列。新增人员在表尾填写。按一级部门、二级部门、三级部门、组别依次选择，不适用的层级留空。调岗时请清空原来下级部门和组别的内容后重新选择。"
     )
     st.caption(
-        "组织连线按部门或组生成，直属上级可单独填写。请保留隐藏的关联码和工作表。兼容旧版名册与原路径版。"
+        "直属上级可单独填写。新增组别可在组别列输入以「组」结尾的名称。离职时保留原行，选「离职」移除人员，选「空缺」保留岗位。请保留隐藏的关联码和工作表。兼容六列、十列旧版名册和原路径版。"
     )
     up = st.file_uploader("上传 xlsx", type=["xlsx"], key="upload" + v)
     if up:
@@ -464,6 +464,14 @@ with upload:
             st.write(
                 f"导入后共 {len(other.rows)} 个节点，其中新增或修改 {len(diff)} 个，移除 {len(removed)} 个。"
             )
+            new_groups = [
+                other.paths[k]
+                for k in diff
+                if k not in t.by and other.by[k].kind == "处/组"
+            ]
+            if new_groups:
+                st.warning("请核对将要新增的组别，尤其是调岗时保留的旧组名。")
+                st.text("\n".join(new_groups))
             if diff or removed:
                 st.dataframe(
                     [

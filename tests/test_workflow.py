@@ -35,7 +35,13 @@ class Workflow(unittest.TestCase):
     def test_new_role_and_manager_exit(self):
         t, r = change(self.t, "新增", "测试乙", "N0002", "主管", "北京")
         after, _ = change(t, "离职", "示例甲", "N0002")
-        self.assertEqual(t.kids["N0002"], after.kids["N0002"])
+        self.assertEqual(r.note, "直线经理 示例甲")
+        # A departing supervisor should no longer be named on their reports.
+        expected = [
+            replace(item, note="") if item.id == r.id else item
+            for item in t.kids["N0002"]
+        ]
+        self.assertEqual(expected, after.kids["N0002"])
         self.assertEqual(
             set(after.by), {b["id"] for p in chart(after) for b in p["boxes"]}
         )

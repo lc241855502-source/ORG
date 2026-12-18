@@ -180,9 +180,12 @@ def read(data):
     return Tree(rows, logs)
 
 
-# The six visible fields are the only day-to-day inputs. A hidden stable key
+# The nine visible fields are the only day-to-day inputs. A hidden stable key
 # follows each table row through Excel sorts. Structure is keyed, never positional.
-STAFF_HEADER = "姓名 部门或组 职务 工作地 直属上级 状态 关联码".split()
+LEGACY_HEADER = "姓名 部门或组 职务 工作地 直属上级 状态 关联码".split()
+STAFF_HEADER = (
+    "姓名 一级部门 二级部门 三级部门 组别 职务 工作地 直属上级 状态 关联码".split()
+)
 
 
 def department(t, r):
@@ -191,7 +194,7 @@ def department(t, r):
     return r.id
 
 
-def department_labels(t):
+def organization_paths(t):
     paths = {}
     for r in t.rows:
         if r.kind == "岗位" and r.parent:
@@ -203,12 +206,61 @@ def department_labels(t):
             if at.kind != "岗位":
                 names.append(at.label)
         paths[r.id] = list(reversed(names))
+    return paths
+
+
+def department_labels(t):
+    """Labels used by the legacy six-column workbook."""
+    paths = organization_paths(t)
     choices = {key: " / ".join(path[-2:]) for key, path in paths.items()}
     counts = Counter(choices.values())
     for key, label in choices.items():
         if counts[label] > 1:
             choices[key] = " / ".join(paths[key]) + " (" + key + ")"
     return choices
+
+
+def organization_fields(t):
+    """Omit job titles, keep the top three tiers and retain every deeper tier in E."""
+    result = {}
+    for key, parts in organization_paths(t).items():
+        if len(parts) > 3:
+            fields = parts[:3] + [" / ".join(parts[3:])]
+        elif len(parts) > 1 and parts[-1].endswith("组"):
+            fields = parts[:-1] + [""] * (4 - len(parts)) + [parts[-1]]
+        else:
+            fields = parts + [""] * (4 - len(parts))
+        result[key] = tuple(fields)
+    # Preserve distinct paths when separate managers have identically named units.
+    counts = Counter(result.values())
+    for key, row in result.items():
+        if counts[row] > 1:
+            last = max(i for i, x in enumerate(row) if x)
+            result[key] = row[:last] + (f"{row[last]} ({key})",) + row[last + 1 :]
+    return result
+
+
+def dropdowns(options):
+    """Build Excel name references and choices keyed by the full parent path."""
+    columns = [[] for _ in range(7)]
+    names = {"OrgBlank": "$Q$2"}
+    for j, letter in enumerate("BCDE"):
+        by_parent = defaultdict(set)
+        for path in options.values():
+            if path[j]:
+                by_parent["|".join(path[:j])].add(path[j])
+        col = "JKLM"[j]
+        for i, (parent, values) in enumerate(sorted(by_parent.items()), 1):
+            start = len(columns[j]) + 2
+            columns[j].extend(sorted(values))
+            key = f"Org{letter}_{i}" if j else "OrgChoices"
+            names[key] = f"${col}${start}:${col}${len(columns[j]) + 1}"
+            if j:
+                columns[j + 3].append(parent)
+        if j:
+            pc = "NOP"[j - 1]
+            names[f"Parents{letter}"] = f"${pc}$2:${pc}${max(2, len(by_parent) + 1)}"
+    return columns, names
 
 
 def manager(note):
@@ -225,8 +277,8 @@ def manager_note(note, person, different):
 
 
 def simple_data(t):
-    options = department_labels(t)
-    labels = sorted(options.values())
+    options = organization_fields(t)
+    columns, _ = dropdowns(options)
     people = []
     structure = []
     for i, r in enumerate(t.rows):
@@ -235,7 +287,7 @@ def simple_data(t):
             people.append(
                 [
                     r.name,
-                    options[department(t, r)],
+                    *options[department(t, r)],
                     r.role,
                     r.city,
                     manager(r.note),
@@ -259,22 +311,24 @@ def simple_data(t):
                 r.role if org else "",
                 r.city if org else "",
                 marker,
-                labels[i] if i < len(labels) else "",
+                *(col[i] if i < len(col) else "" for col in columns),
             ]
         )
     return people, structure, t.log
 
 
 def read_simple(records):
-    vals = records("人员名册", 1, 7)
-    if next(vals, []) != STAFF_HEADER:
-        raise ValueError("请保留人员名册的六列表头和隐藏的关联码。")
+    vals = records("人员名册", 1, len(STAFF_HEADER))
+    header = next(vals, [])
+    legacy = header[:7] == LEGACY_HEADER
+    if not legacy and header != STAFF_HEADER:
+        raise ValueError("请保留人员名册的九列表头和隐藏的关联码。")
     logs = list(records("变动记录", 2, 13))
     structure = []
     visible = set()
     follow = set()
     for line in records("制图结构", 2, 10):
-        key, parent, label, kind, hc, note, role, city, marker, _ = line
+        key, parent, label, kind, hc, note, role, city, marker = line[:9]
         if not key or marker not in ("组织", "随职务", "人员"):
             raise ValueError("制图结构缺少有效编号或标记，请重新下载名册。")
         if marker != "组织":
@@ -296,29 +350,55 @@ def read_simple(records):
             )
         )
     base = Tree(structure)
-    options = department_labels(base)
+    options = department_labels(base) if legacy else organization_fields(base)
     lookup = {v: k for k, v in options.items()}
     short = defaultdict(list)
     for k in options:
         short[base.by[k].label].append(k)
     entries = {}
     new = []
+    group_counter = nextid(structure)
+    added_groups = []
     for i, values in enumerate(vals, 2):
-        name, unit, role, city, boss, state, key = map(clean, values)
+        if legacy:
+            name, unit, role, city, boss, state, key = map(clean, values[:7])
+        else:
+            name, one, two, three, group, role, city, boss, state, key = map(
+                clean, values
+            )
+            unit = (one, two, three, group)
+
         state = state or "在职"
         if key:
             if key not in visible or key in entries:
                 raise ValueError(
-                    f"第 {i} 行的关联码已重复或不属于此表。新增人员请在末行填写六列，不要复制整行。"
+                    f"第 {i} 行的关联码已重复或不属于此表。新增人员请在表尾填写可见列，不要复制整行。"
                 )
         if not name and state != "空缺":
             raise ValueError(f"第 {i} 行缺姓名。离职请保留姓名并选择「离职」。")
         if unit in lookup:
             dept = lookup[unit]
-        elif len(short[unit]) == 1:
+        elif legacy and len(short[unit]) == 1:
             dept = short[unit][0]
+        elif (
+            not legacy
+            and group.endswith("组")
+            and " / " not in group
+            and (one, two, three, "") in lookup
+            and state != "离职"
+        ):
+            parent = lookup[(one, two, three, "")]
+            if any(c.label == group for c in base.kids[parent]):
+                raise ValueError(f"第 {i} 行的组别与已有组织重名，请按下拉列表选择。")
+            dept = nid(group_counter)
+            group_counter += 1
+            lookup[unit] = dept
+            added_groups.append(Node("", "", "", "组织", group, parent, dept, "处/组"))
         else:
-            raise ValueError(f"第 {i} 行「{unit}」未对应唯一部门，请用部门下拉框选择。")
+            path = unit if legacy else " / ".join(x for x in unit if x)
+            raise ValueError(
+                f"第 {i} 行「{path}」无法匹配。请从左到右选择所属部门，清空不适用的层级。"
+            )
         if not key and state == "空缺" and name not in VAC:
             name = "TBH"
         item = (name or "TBH", dept, role, city, boss, state)
@@ -332,6 +412,10 @@ def read_simple(records):
         raise ValueError(
             "名册缺少人员行。请保留原行并把状态改为「离职」，不要删除关联码。"
         )
+
+    if added_groups:
+        structure.extend(added_groups)
+        base = Tree(structure)
 
     def nearest(key):
         while key:
@@ -452,7 +536,7 @@ def workbook(t):
     ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
     data = simple_data(t)
     last = max(2, len(data[0]) + 1)
-    dep_count = sum(bool(r[-1]) for r in data[1])
+    _, ranges = dropdowns(organization_fields(t))
     buf = BytesIO()
     with (
         ZipFile(BASE / "assets" / "staff-template.xlsx") as seed,
@@ -465,13 +549,14 @@ def workbook(t):
                 for sheet in doc.find(ns + "sheets")[1:]:
                     sheet.set("state", "hidden")
                 names = E.SubElement(doc, ns + "definedNames")
-                E.SubElement(
-                    names, ns + "definedName", name="OrgChoices"
-                ).text = f"'制图结构'!$J$2:$J${dep_count + 1}"
+                for key, ref in ranges.items():
+                    E.SubElement(
+                        names, ns + "definedName", name=key
+                    ).text = f"'制图结构'!{ref}"
             elif path == "xl/tables/table1.xml":
                 doc = E.fromstring(body)
                 for tag in (doc, doc.find(ns + "autoFilter")):
-                    tag.set("ref", f"A1:G{last}")
+                    tag.set("ref", f"A1:J{last}")
             elif path.startswith("xl/worksheets/sheet") and path.endswith(".xml"):
                 idx = int(path[-5]) - 1
                 doc = E.fromstring(body)
@@ -486,17 +571,29 @@ def workbook(t):
                         rule.set("showErrorMessage", "1")
                         rule.set("allowBlank", "1")
                         rule.set("promptTitle", "维护提示")
+                        col = rule.get("sqref")[0]
                         rule.set(
                             "prompt",
-                            "从列表选择部门或组。新增人员请在表尾另起一行。"
-                            if rule.get("sqref").startswith("B")
-                            else "离职请保留原行并选择离职，导入后该员工将从图中移除。",
+                            {
+                                "B": "从左到右选择组织层级。调岗后请清空不适用的下级部门和组别。",
+                                "C": "先选一级部门。没有二级部门时留空。",
+                                "D": "先选二级部门。部门直属的小组可直接在组别列选择。",
+                                "E": "没有组别时留空。新组可直接输入以「组」结尾的名称，导入时核对。",
+                                "I": "离职保留原行并选择「离职」。需要保留岗位时选「空缺」。",
+                            }[col],
                         )
+                        if col == "E":
+                            rule.set("errorStyle", "warning")
+                            rule.set("errorTitle", "新组别")
+                            rule.set(
+                                "error",
+                                "请核对上级部门。若确需新增以「组」结尾的组别，请确认继续。",
+                            )
                 for i, vals in enumerate(data[idx], 2):
                     row = deepcopy(models[(i - 2) % 2 if idx == 0 else 0])
                     row.set("r", str(i))
                     for j, (cell, v) in enumerate(zip(row, vals)):
-                        if not idx and j == 5 and v != "在职":
+                        if not idx and j == 8 and v != "在职":
                             cell.set("s", models[3 if v == "待入职" else 2][j].get("s"))
                         cell.set("r", chr(65 + j) + str(i))
                         for elm in list(cell):
@@ -618,8 +715,21 @@ def parse(text, t):
         for r in t.rows
         if r.label and r.label in s and r.label != name and r.kind != "岗位"
     ]
-    longest = max((len(r.label) for r in hints), default=0)
-    exact = [r for r in hints if len(r.label) == longest]
+    # A short group name can follow much longer parent names. Prefer the
+    # candidate whose organizational ancestors also occur in the request.
+    # Equally good matches require the operator to choose in the form.
+    mentioned = {r.id for r in hints}
+
+    def rank(r):
+        ancestor = r.parent
+        matches = 0
+        while ancestor:
+            matches += ancestor in mentioned
+            ancestor = t.by[ancestor].parent
+        return (matches, len(r.label))
+
+    best = max(map(rank, hints), default=None)
+    exact = [r for r in hints if rank(r) == best]
     hint = exact[0].id if len(exact) == 1 else ""
     return action, name, ident, hint, role[1] if role else "", place
 
@@ -653,6 +763,10 @@ def change(t, action, name, target, role="", city="", text="", note=None):
             )
     if note is not None:
         new = replace(new, note=note)
+    if action == "新增" and not manager(new.note):
+        leader = t.by[target]
+        if leader.name and leader.state in ("在职", "待离职"):
+            new = replace(new, note=manager_note(new.note, leader.name, False))
     if old and old.kind == "岗位":
         label = old.label
         if old.name in label:
