@@ -147,8 +147,20 @@ def chart(t):
     return result
 
 
+# Logical pixels on a 960 x 540 slide. All ranks share the same fixed cap.
+BOX_SIZE = (132, 42)
+
+
 def _layout_page(t, pages, i, root, groups, summary):
     assistants = []
+    office = overview(t, root)
+    body = [(a, ch) for a, ch in groups if not (aide(a) and not ch)] if office else []
+    widths = [max(1, math.ceil(len(ch) / 7)) for a, ch in body]
+    # Widths are branch footprints, never multipliers of the node dimensions.
+    tracks = sum(widths)
+    dx = min(154, 918 / max(1, tracks))
+    dense = tracks > 6
+    w, h = (min(BOX_SIZE[0], math.floor(dx) - 12), 36) if dense else BOX_SIZE
     boxes = []
     labels = []
     lines = []
@@ -167,7 +179,7 @@ def _layout_page(t, pages, i, root, groups, summary):
         for x in xs:
             line(x, mid, x, y2)
 
-    def box(r, cx, y, w, h, *, top=False, compact=False, parts=None, style=None):
+    def box(r, cx, y, *, top=False, compact=False, parts=None, style=None):
         flag = r.state if r.state in ("待离职", "待入职") else ""
         org = r.kind != "岗位"
         hc = "14+2" if str(r.hc) == "14+2残疾人" else r.hc
@@ -189,18 +201,15 @@ def _layout_page(t, pages, i, root, groups, summary):
         if parts is None:
             if org:
                 parts = [label, join(r.name, r.role), join(r.city, flag)]
-                if compact:
-                    if h <= 34:
-                        who = r.name or r.role.split("  ")[0]
-                        if "（代）" in r.role:
-                            who += "（代）"
-                        parts = [label, join(who, flag)]
-                    else:
-                        parts = [label, join(r.name, r.role, flag)]
-                        if units(parts[1]) > 8.5 and w < 120:
-                            parts = [label, r.name, join(r.role, flag)]
-                if top:
-                    parts = [label, join(r.name, r.role, r.city, flag)]
+                if compact and dense:
+                    who = r.name or r.role.split("  ")[0]
+                    if "（代）" in r.role:
+                        who += "（代）"
+                    parts = [label, join(who, flag)]
+                elif dense:
+                    parts = [label, r.name, join(r.role, flag)]
+                if top and dense:
+                    parts = [label, join(r.name, r.role), join(r.city, flag)]
             else:
                 tag = (
                     r.label
@@ -222,22 +231,31 @@ def _layout_page(t, pages, i, root, groups, summary):
                 ]
                 if duties(r):
                     parts = [join(r.name, r.role, r.city, flag), duties(r)]
-                if compact and units(parts[0]) > 9 and not duties(r):
+                if dense and compact and units(parts[0]) > 8 and not duties(r):
                     parts = [r.name, join(r.role, flag)]
             if (
                 not top
                 and not compact
                 and len(parts) == 2
-                and units(parts[0]) > 12
+                and units(parts[0]) > 10.5
                 and not duties(r)
             ):
                 parts = [r.name, r.role, parts[1]]
         parts = [s for s in parts if s] or [label]
-        fs = min(16 if top else (12.2 if compact else 13.6), h / (1.32 * len(parts)))
+        # Standard typography; wrap onto the available lines before fitting long names.
+        sizes = (10.5, 9.4, 9.0) if dense else (11.8, 10.8, 10)
+        if (
+            len(parts) == 2
+            and units(parts[0]) > 10
+            and r.name
+            and not org
+            and not duties(r)
+        ):
+            parts = [r.name, r.role, parts[1]]
         tx = []
         for j, s in enumerate(parts):
-            size = min(fs if not j else fs * 0.915, (w - 8) / max(1, units(s) * 1.045))
-            tx.append((s, round(size, 2), not j))
+            size = min(sizes[min(j, 2)], (w - 6) / max(1, units(s) * 1.02))
+            tx.append((s, round(size, 2), j == 0))
         boxes.append(
             {
                 "id": r.id,
@@ -250,12 +268,14 @@ def _layout_page(t, pages, i, root, groups, summary):
             }
         )
 
-    def stem(cx, start, items, y, step, width, height, lanes, dx, draw):
+    def stem(cx, start, items, y, step, lanes, dx, draw, anchor=None):
+        width, height = w, h
+        anchor = cx if anchor is None else anchor
         # A shared vertical spine sits in the gutter, outside all boxes.
         if not items:
             return
         if len(items) == 1:
-            line(cx, start, cx, y)
+            fork(anchor, start, [cx], y)
             draw(items[0], cx, y)
             return
         xs = []
@@ -277,7 +297,7 @@ def _layout_page(t, pages, i, root, groups, summary):
                     yy + height / 2,
                 )
                 draw(a, x, yy)
-        fork(cx, start, xs, y)
+        fork(anchor, start, xs, y)
 
     title = "集团组织架构" if root == t.root else root.label
     multi = sum(a == root for a, _, _ in pages) > 1
@@ -300,169 +320,152 @@ def _layout_page(t, pages, i, root, groups, summary):
         and units(join(*(a.label for a, _ in groups))) < 16
     ):
         title = root.label + " · " + "、".join(a.label for a, _ in groups)
-    if overview(t, root):
+
+    def scope(x, y, s):
+        labels.append(
+            {
+                "x": x - w / 2,
+                "y": y,
+                "w": w,
+                "h": h,
+                "style": "scope",
+                "tx": [(s, min(10.5 if dense else 11.8, (w - 6) / units(s)), True)],
+            }
+        )
+
+    if office:
         title = root.label + " · 部门与区域"
-        body = [(a, ch) for a, ch in groups if not (aide(a) and not ch)]
         assistants = [a for a, ch in groups if aide(a) and not ch]
-        widths = [max(1, math.ceil(len(ch) / 7)) for a, ch in body]
-        dx = min(154, 918 / sum(widths))
-        w = min(132, dx - 14)
-        start = 480 - sum(widths) * dx / 2
-        centers = [start + dx * (sum(widths[:j]) + k / 2) for j, k in enumerate(widths)]
-        box(root, 480, 25, 216, 52, top=True)
+        start = 480 - tracks * dx / 2
+        branches = [
+            start + dx * (sum(widths[:j]) + k / 2) for j, k in enumerate(widths)
+        ]
+        # Space the first level evenly. Only the connectors follow the wider child grids.
+        step = min(164, (branches[-1] - branches[0]) / max(1, len(body) - 1))
+        centers = [480 + (k - (len(body) - 1) / 2) * step for k in range(len(body))]
+        # Avoid crossing when many double columns are clustered at just one side.
+        stems = [
+            bx if lanes > 1 or len(ch) == 1 and not duties(a) else bx - dx / 2
+            for bx, lanes, (a, ch) in zip(branches, widths, body)
+        ]
+        if step < w + 6 or any(
+            max(centers[k], stems[k]) + 4 >= min(centers[k + 1], stems[k + 1])
+            for k in range(len(body) - 1)
+        ):
+            centers = branches
+        box(root, 480, 26, top=True)
         if assistants:
             a = assistants[0]
-            line(480, 95, 610, 95)
+            line(480, 91, 630 - w / 2, 91)
             box(
                 a,
-                686,
-                76,
-                152,
-                38,
+                630,
+                91 - h / 2,
                 parts=[
                     join(a.name, a.role),
                     join(a.city, a.state if a.state != "在职" else ""),
                 ],
                 style="assistant" if a.state == "在职" else None,
             )
-        fork(480, 77, centers, 132, 120)
-        for (a, ch), cx, lanes in zip(body, centers, widths):
+        first = 127 if dense else 129
+        fork(480, 26 + h, centers, first, 119)
+        for (a, ch), cx, bx, lanes in zip(body, centers, branches, widths):
             custom = None
             if duties(a):
                 custom = [a.name, a.role]
-            elif units(a.label) > 8 and not a.name and not a.role:
+            elif dense and units(a.label) > 8 and not a.name and not a.role:
                 custom = a.label.replace("暨", "暨|").split("|")
             box(
                 a,
                 cx,
-                132,
-                dx * lanes - 9,
-                56,
-                compact=True,
+                first,
                 parts=custom,
                 style="major" if a.state in ("在职", "组织") else None,
             )
 
-            # Duties without a department are annotations, never staffing rows.
             def small(n, x, y):
                 if isinstance(n, str):
-                    labels.append(
-                        {
-                            "x": x - w / 2,
-                            "y": y,
-                            "w": w,
-                            "h": 34,
-                            "style": "scope",
-                            "tx": [(n, min(12, (w - 8) / units(n)), True)],
-                        }
-                    )
+                    scope(x, y, n)
                 else:
-                    box(n, x, y, w, 34, compact=True)
+                    box(n, x, y, compact=True)
 
             extra = [
                 s
                 for s in duties(a).split("、")
                 if s and not any(c.label.startswith(s) for c in ch)
             ]
-            if len(ch) + len(extra) <= 7 * lanes:
-                stem(cx, 188, extra + ch, 205, 40, w, 34, lanes, dx, small)
-            else:
-                stem(cx, 188, ch, 205, 40, w, 34, lanes, dx, small)
+            if len(ch) + len(extra) > 7 * lanes:
+                extra = []
+            step_y = (481 - 185 - h) / 6
+            stem(bx, first + h, extra + ch, 185, step_y, lanes, dx, small, anchor=cx)
     elif duties(root) and len(groups) == 1 and 0 < len(groups[0][1]) <= 6:
-        # Keep all areas of responsibility on one level above their team.
         a, team = groups[0]
-        work = [s for s in duties(root).split("、") if s and not a.label.startswith(s)]
-        work = work[:4]
-        box(
-            root,
-            480,
-            70,
-            254,
-            52,
-            top=True,
-            parts=[join(root.name, root.role), root.city],
-        )
+        work = [s for s in duties(root).split("、") if s and not a.label.startswith(s)][
+            :4
+        ]
+        box(root, 480, 72, top=True, parts=[join(root.name, root.role), root.city])
         xs = [480 + (k - len(work) / 2) * 162 for k in range(len(work) + 1)]
-        fork(480, 122, xs, 173)
+        fork(480, 72 + h, xs, 173)
         for x, s in zip(xs, work):
-            labels.append(
-                {
-                    "x": x - 66,
-                    "y": 173,
-                    "w": 132,
-                    "h": 54,
-                    "style": "scope",
-                    "tx": [(s, min(14, 118 / units(s)), True)],
-                }
-            )
-        box(a, xs[-1], 173, 132, 54)
+            scope(x, 173, s)
+        box(a, xs[-1], 173)
         members = [480 + (k - (len(team) - 1) / 2) * 152 for k in range(len(team))]
-        fork(xs[-1], 227, members, 307)
+        fork(xs[-1], 173 + h, members, 307)
         for m, x in zip(team, members):
-            box(m, x, 307, 132, 39)
+            box(m, x, 307)
     elif summary:
         count = len(groups)
         cols = max(1, math.ceil(count / max(1, math.ceil(count / 6))))
         rows = math.ceil(count / cols)
         dx = min(174, 912 / cols)
-        y0 = 118 if rows <= 1 else 85
-        box(root, 480, y0, 254, 56, top=True)
+        y0 = 140 if rows <= 1 else 85
+        box(root, 480, y0, top=True)
         y = y0 + 113
         xs = [480 + (j - (cols - 1) / 2) * dx for j in range(cols)]
         if rows <= 1:
-            fork(480, y0 + 56, xs if count else [], y)
+            fork(480, y0 + h, xs if count else [], y)
             for (a, _), cx in zip(groups, xs):
-                box(a, cx, y, 132, 54 if a.kind != "岗位" else 39)
+                box(a, cx, y)
         else:
             bases = [cx - dx / 2 for cx in xs]
-            fork(480, y0 + 56, bases, y)
+            fork(480, y0 + h, bases, y)
             for j, cx in enumerate(xs):
                 items = groups[j::cols]
-                line(bases[j], y, bases[j], y + (len(items) - 1) * 69 + 27)
+                line(bases[j], y, bases[j], y + (len(items) - 1) * 69 + h / 2)
                 for z, (a, _) in enumerate(items):
-                    h = 39 if a.kind == "岗位" else 54
-                    cy = y + 27 + 69 * z
-                    line(bases[j], cy, cx - 66, cy)
-                    box(a, cx, cy - h / 2, 132, h)
+                    cy = y + h / 2 + 69 * z
+                    line(bases[j], cy, cx - w / 2, cy)
+                    box(a, cx, cy - h / 2)
     elif len(groups) > 6:
-        # Two shelves fed from the same trunk through the centre gutter.
         split = 2 * math.ceil(len(groups) / 4)
-        top_row = groups[:split]
-        bottom_row = groups[split:]
-        box(root, 480, 42, 254, 50, top=True)
-        for row, yy in [(top_row, 143), (bottom_row, 340)]:
+        box(root, 480, 42, top=True)
+        for row, yy in [(groups[:split], 143), (groups[split:], 340)]:
             half = math.ceil(len(row) / 2)
             xs = [480 + (k - half + 0.5) * 152 for k in range(len(row))]
-            fork(480, 92 if yy == 143 else 121, xs, yy, 121 if yy == 143 else 311)
+            fork(480, 42 + h if yy == 143 else 121, xs, yy, 121 if yy == 143 else 311)
             for (a, ch), cx in zip(row, xs):
-                h = 39 if a.kind == "岗位" else 54
-                box(a, cx, yy, 132, h)
+                box(a, cx, yy)
                 if ch:
                     line(cx, yy + h, cx, yy + 86)
-                    box(ch[0], cx, yy + 86, 132, 39)
+                    box(ch[0], cx, yy + 86)
     else:
         spans = [span(ch) for a, ch in groups]
         rows = max([math.ceil(len(ch) / k) for (_, ch), k in zip(groups, spans)] + [0])
         dx = min(174, 912 / sum(spans))
-        step = 47 if rows <= 6 else (45 if rows == 7 else 42)
-        h = 39
-        y0 = {8: 20, 7: 29, 6: 42, 5: 59, 4: 70, 3: 82, 2: 92, 1: 102, 0: 115}[rows]
-        y1 = y0 + (64 if rows == 8 else 70 if rows == 7 else 88)
-        y2 = y1 + (64 if rows == 8 else 68 if rows == 7 else 77)
-        box(root, 480, y0, 254, 50, top=True)
+        step = {8: 46, 7: 48, 6: 50}.get(rows, 54)
+        y0 = {8: 16, 7: 28, 6: 42, 5: 59, 4: 70, 3: 82, 2: 92, 1: 102, 0: 115}[rows]
+        gap = {8: 9, 7: 18, 6: 26}.get(rows, 34)
+        y1 = y0 + h + gap
+        y2 = y1 + h + gap
+        box(root, 480, y0, top=True)
         centers = [
             480 + dx * (sum(spans[:j]) + k / 2 - sum(spans) / 2)
             for j, k in enumerate(spans)
         ]
-        fork(480, y0 + 50, centers, y1)
+        fork(480, y0 + h, centers, y1)
         for (a, ch), cx, k in zip(groups, centers, spans):
-            hh = 54 if a.kind != "岗位" else 39
-            box(a, cx, y1, 132, hh)
-
-            def standard(n, x, y):
-                box(n, x, y, 132, h)
-
-            stem(cx, y1 + hh, ch, y2, step, 132, h, k, dx, standard)
+            box(a, cx, y1)
+            stem(cx, y1 + h, ch, y2, step, k, dx, box)
     shown = {b["id"] for b in boxes}
     notes = [
         join(n.name or n.label, n.note.split("。")[0])
@@ -471,7 +474,7 @@ def _layout_page(t, pages, i, root, groups, summary):
     ]
     tip = "。".join(notes)
     if units(tip) > 64:
-        tip = "其他汇报关系详见名册备注。"
+        tip = "其他汇报关系详见名册「直属上级」列。"
     if root == t.root:
         tip = "连线表示组织归属。"
     if labels:

@@ -121,7 +121,7 @@ if "tree" not in ss:
             )
         )
     incoming = st.file_uploader(
-        "选择组织名册或原路径版 Excel", type=["xlsx"], key="start_upload"
+        "选择人员名册、旧版名册或原路径版 Excel", type=["xlsx"], key="start_upload"
     )
     example = st.button("试用虚构示例", disabled=incoming is not None)
     if incoming is not None or example:
@@ -449,10 +449,10 @@ with find:
 with upload:
     st.markdown("#### 用 Excel 批量更新")
     st.write(
-        "下载当前名册，修改后在这里导入。系统会校验编号、上下级和状态，并重新绘图。"
+        "只需编辑「人员名册」的六列。新增人员在表尾填写，部门或组和状态可下拉选择。离职时保留原行，选「离职」移除人员，选「空缺」保留岗位。"
     )
     st.caption(
-        "支持简表和原路径版。读取名册标准列及简表变动记录，其他页和自定义格式请另行保存。导入会生成完整新版本。"
+        "组织连线按部门或组生成，直属上级可单独填写。请保留隐藏的关联码和工作表。兼容旧版名册与原路径版。"
     )
     up = st.file_uploader("上传 xlsx", type=["xlsx"], key="upload" + v)
     if up:

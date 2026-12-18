@@ -13,3 +13,4 @@ uploads/
 *.ppt*
 !assets/example.xlsx
 !assets/theme.pptx
+!assets/staff-template.xlsx

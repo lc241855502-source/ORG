@@ -100,3 +100,20 @@ class Layout(TestCase):
                             or a["x"] + a["w"] <= x
                             or a["y"] + a["h"] <= y
                         )
+
+    def test_one_size_for_all_levels(self):
+        from chart import BOX_SIZE
+
+        for extra in (0, 5):
+            t = Tree(
+                self.t.rows + [row(f"D{i}", "G", f"附加部门{i}") for i in range(extra)]
+            )
+            for page in chart(t):
+                sizes = {(b["w"], b["h"]) for b in page["boxes"] + page["labels"]}
+                self.assertEqual(len(sizes), 1)
+                w, h = sizes.pop()
+                if extra and page["root"] == "G":
+                    self.assertLess(w, BOX_SIZE[0])
+                    self.assertLess(h, BOX_SIZE[1])
+                else:
+                    self.assertEqual((w, h), BOX_SIZE)

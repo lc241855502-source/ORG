@@ -115,6 +115,14 @@ def read(data):
             if any(clean(c) for c in line):
                 yield [c if c is not None else "" for c in line]
 
+    if "人员名册" in book:
+        try:
+            if not {"制图结构", "变动记录"} <= set(book.sheetnames):
+                raise ValueError("请上传完整的人员名册，保留隐藏的制图结构和变动记录。")
+            return read_simple(records)
+        finally:
+            book.close()
+
     logs = []
     if "组织名册" in book:
         vals = records("组织名册", 1, 10)
@@ -165,68 +173,348 @@ def read(data):
                 )
             )
     else:
-        raise ValueError("找不到「组织名册」或原路径版的「组织架构表」。")
+        raise ValueError(
+            "请使用「人员名册」、旧版「组织名册」或原路径版「组织架构表」。"
+        )
     book.close()
     return Tree(rows, logs)
 
 
+# The six visible fields are the only day-to-day inputs. A hidden stable key
+# follows each table row through Excel sorts. Structure is keyed, never positional.
+STAFF_HEADER = "姓名 部门或组 职务 工作地 直属上级 状态 关联码".split()
+
+
+def department(t, r):
+    while r.kind == "岗位" and r.parent:
+        r = t.by[r.parent]
+    return r.id
+
+
+def department_labels(t):
+    paths = {}
+    for r in t.rows:
+        if r.kind == "岗位" and r.parent:
+            continue
+        names = [r.label]
+        at = r
+        while at.parent and at.parent != t.root.id:
+            at = t.by[at.parent]
+            if at.kind != "岗位":
+                names.append(at.label)
+        paths[r.id] = list(reversed(names))
+    choices = {key: " / ".join(path[-2:]) for key, path in paths.items()}
+    counts = Counter(choices.values())
+    for key, label in choices.items():
+        if counts[label] > 1:
+            choices[key] = " / ".join(paths[key]) + " (" + key + ")"
+    return choices
+
+
+def manager(note):
+    match = re.match(r"^(?:直线经理|直接汇报)\s*([^。]+)", note)
+    return match[1].strip() if match else ""
+
+
+def manager_note(note, person, different):
+    if manager(note) == person:
+        return note
+    tail = re.sub(r"^(?:(?:直线经理|直接汇报)[^。]*|系统未填直线经理)。?", "", note)
+    prefix = ("直接汇报" if different else "直线经理 ") + person if person else ""
+    return "。".join(filter(None, [prefix, tail]))
+
+
+def simple_data(t):
+    options = department_labels(t)
+    labels = sorted(options.values())
+    people = []
+    structure = []
+    for i, r in enumerate(t.rows):
+        org = r.state == "组织"
+        if not org:
+            people.append(
+                [
+                    r.name,
+                    options[department(t, r)],
+                    r.role,
+                    r.city,
+                    manager(r.note),
+                    r.state,
+                    r.id,
+                ]
+            )
+        marker = (
+            "组织"
+            if org
+            else ("随职务" if r.kind == "岗位" and r.label == r.role else "人员")
+        )
+        structure.append(
+            [
+                r.id,
+                r.parent,
+                r.label,
+                r.kind,
+                r.hc,
+                r.note,
+                r.role if org else "",
+                r.city if org else "",
+                marker,
+                labels[i] if i < len(labels) else "",
+            ]
+        )
+    return people, structure, t.log
+
+
+def read_simple(records):
+    vals = records("人员名册", 1, 7)
+    if next(vals, []) != STAFF_HEADER:
+        raise ValueError("请保留人员名册的六列表头和隐藏的关联码。")
+    logs = list(records("变动记录", 2, 13))
+    structure = []
+    visible = set()
+    follow = set()
+    for line in records("制图结构", 2, 10):
+        key, parent, label, kind, hc, note, role, city, marker, _ = line
+        if not key or marker not in ("组织", "随职务", "人员"):
+            raise ValueError("制图结构缺少有效编号或标记，请重新下载名册。")
+        if marker != "组织":
+            visible.add(key)
+        if marker == "随职务":
+            follow.add(key)
+        structure.append(
+            Node(
+                "TBH" if marker != "组织" else "",
+                clean(role),
+                clean(city),
+                "空缺" if marker != "组织" else "组织",
+                clean(label),
+                clean(parent),
+                clean(key),
+                clean(kind),
+                hc,
+                clean(note),
+            )
+        )
+    base = Tree(structure)
+    options = department_labels(base)
+    lookup = {v: k for k, v in options.items()}
+    short = defaultdict(list)
+    for k in options:
+        short[base.by[k].label].append(k)
+    entries = {}
+    new = []
+    for i, values in enumerate(vals, 2):
+        name, unit, role, city, boss, state, key = map(clean, values)
+        state = state or "在职"
+        if key:
+            if key not in visible or key in entries:
+                raise ValueError(
+                    f"第 {i} 行的关联码已重复或不属于此表。新增人员请在末行填写六列，不要复制整行。"
+                )
+        if not name and state != "空缺":
+            raise ValueError(f"第 {i} 行缺姓名。离职请保留姓名并选择「离职」。")
+        if unit in lookup:
+            dept = lookup[unit]
+        elif len(short[unit]) == 1:
+            dept = short[unit][0]
+        else:
+            raise ValueError(f"第 {i} 行「{unit}」未对应唯一部门，请用部门下拉框选择。")
+        if not key and state == "空缺" and name not in VAC:
+            name = "TBH"
+        item = (name or "TBH", dept, role, city, boss, state)
+        if key:
+            entries[key] = item
+        elif state == "离职" or not role:
+            raise ValueError(f"第 {i} 行是新增记录，请填写职务并选择有效的任职状态。")
+        else:
+            new.append(item)
+    if visible - entries.keys():
+        raise ValueError(
+            "名册缺少人员行。请保留原行并把状态改为「离职」，不要删除关联码。"
+        )
+
+    def nearest(key):
+        while key:
+            if key in entries and entries[key][5] not in ("离职", "空缺"):
+                return entries[key][0]
+            key = base.by[key].parent
+        return ""
+
+    rows = []
+    for r in structure:
+        if r.id not in entries:
+            rows.append(r)
+            continue
+        name, dep, role, city, boss, state = entries[r.id]
+        if state == "离职":
+            logs.append(
+                [
+                    datetime.now(timezone(timedelta(hours=8))).strftime(
+                        "%Y-%m-%d %H:%M:%S"
+                    ),
+                    "离职",
+                    r.id,
+                    r.label,
+                    name,
+                    "",
+                    "",
+                    "已离职",
+                    role,
+                    "",
+                    city,
+                    "",
+                    "人员名册中标记离职",
+                ]
+            )
+            if r.kind != "岗位" or base.kids[r.id] or not r.parent:
+                rows.append(
+                    replace(
+                        r,
+                        name="",
+                        kind="处/组" if r.kind == "岗位" else r.kind,
+                        state="组织",
+                        note="",
+                        role="",
+                        city="",
+                    )
+                )
+            continue
+        moved = dep != department(base, r)
+        if moved and (r.kind != "岗位" or base.kids[r.id]):
+            raise ValueError(
+                f"{name} 的岗位关联部门或下属。请保留原组织，在原行登记离职或接任者，并在末行录入新的任职。"
+            )
+        parent = dep if moved else r.parent
+        if state == "空缺" and name not in VAC:
+            name = "TBH"
+        if moved and boss == manager(r.note):
+            boss = nearest(parent)
+        note = manager_note("" if moved else r.note, boss, boss != nearest(parent))
+        label = role if role and (r.id in follow or moved) else r.label
+        rows.append(
+            replace(
+                r,
+                name=name,
+                role=role,
+                city=city,
+                state=state,
+                note=note,
+                parent=parent,
+                label=label,
+            )
+        )
+    counter = nextid(structure)
+    for name, dep, role, city, boss, state in new:
+        boss = boss or nearest(dep)
+        rows.append(
+            Node(
+                name,
+                role,
+                city,
+                state,
+                role,
+                dep,
+                nid(counter),
+                "岗位",
+                "",
+                manager_note("", boss, boss != nearest(dep)),
+            )
+        )
+        counter += 1
+    exits = {
+        key: v[0]
+        for key, v in entries.items()
+        if v[5] in ("离职", "空缺") and v[0] not in VAC
+    }
+    return Tree(clear_departures(rows, exits), logs)
+
+
+def clear_departures(rows, exits):
+    """Clear acting assignments by ID and unambiguous references to departed managers."""
+    if not exits:
+        return rows
+    gone = set(exits.values()) - {r.name for r in rows}
+    result = []
+    for r in rows:
+        acting = re.search(r"兼代人主职编号\s*([A-Za-z0-9_-]+)", r.note)
+        if r.state == "组织" and acting and acting[1] in exits:
+            r = replace(r, role="", note="")
+        if manager(r.note) in gone:
+            r = replace(r, note=manager_note(r.note, "", False))
+        result.append(r)
+    return result
+
+
 def workbook(t):
-    # 使用配套模板。只把确认过的值写入单元格，用户输入永远按文本写入。
+    """Fill the bundled presentation-ready table and the hidden structural index."""
     from copy import deepcopy
 
-    buf = BytesIO()
     ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
-    with ZipFile(TEMPLATE) as seed, ZipFile(buf, "w", ZIP_DEFLATED) as out:
+    data = simple_data(t)
+    last = max(2, len(data[0]) + 1)
+    dep_count = sum(bool(r[-1]) for r in data[1])
+    buf = BytesIO()
+    with (
+        ZipFile(BASE / "assets" / "staff-template.xlsx") as seed,
+        ZipFile(buf, "w", ZIP_DEFLATED) as dst,
+    ):
         for path in seed.namelist():
             body = seed.read(path)
-            if path in ("xl/worksheets/sheet1.xml", "xl/worksheets/sheet2.xml"):
-                main = path.endswith("1.xml")
+            if path == "xl/workbook.xml":
+                doc = E.fromstring(body)
+                for sheet in doc.find(ns + "sheets")[1:]:
+                    sheet.set("state", "hidden")
+                names = E.SubElement(doc, ns + "definedNames")
+                E.SubElement(
+                    names, ns + "definedName", name="OrgChoices"
+                ).text = f"'制图结构'!$J$2:$J${dep_count + 1}"
+            elif path == "xl/tables/table1.xml":
+                doc = E.fromstring(body)
+                for tag in (doc, doc.find(ns + "autoFilter")):
+                    tag.set("ref", f"A1:G{last}")
+            elif path.startswith("xl/worksheets/sheet") and path.endswith(".xml"):
+                idx = int(path[-5]) - 1
                 doc = E.fromstring(body)
                 grid = doc.find(ns + "sheetData")
-                models = list(grid)
-                for row in models[1:]:
+                models = list(grid)[1:]
+                for row in models:
                     grid.remove(row)
-                lines = [astuple(n) for n in t.rows] if main else t.log
-                for i, vals in enumerate(lines, 2):
-                    row = deepcopy(models[3 if main else 1])
+                if idx == 0:
+                    doc.find(ns + "cols")[-1].set("hidden", "1")
+                    for rule in doc.find(ns + "dataValidations"):
+                        rule.set("showInputMessage", "1")
+                        rule.set("showErrorMessage", "1")
+                        rule.set("allowBlank", "1")
+                        rule.set("promptTitle", "维护提示")
+                        rule.set(
+                            "prompt",
+                            "从列表选择部门或组。新增人员请在表尾另起一行。"
+                            if rule.get("sqref").startswith("B")
+                            else "离职请保留原行并选择离职，导入后该员工将从图中移除。",
+                        )
+                for i, vals in enumerate(data[idx], 2):
+                    row = deepcopy(models[(i - 2) % 2 if idx == 0 else 0])
                     row.set("r", str(i))
-                    for j, (c, v) in enumerate(zip(row, vals)):
-                        if main:
-                            sample = (
-                                (
-                                    4
-                                    if vals[3] == "空缺"
-                                    else 5
-                                    if vals[3].startswith("待")
-                                    else 3
-                                )
-                                if j == 3
-                                else (3 if vals[7] == "岗位" else 1)
-                            )
-                            c.set("s", models[sample][j].get("s", "0"))
-                        c.set("r", chr(65 + j) + str(i))
-                        for elm in list(c):
-                            c.remove(elm)
-                        c.attrib.pop("t", None)
+                    for j, (cell, v) in enumerate(zip(row, vals)):
+                        if not idx and j == 5 and v != "在职":
+                            cell.set("s", models[3 if v == "待入职" else 2][j].get("s"))
+                        cell.set("r", chr(65 + j) + str(i))
+                        for elm in list(cell):
+                            cell.remove(elm)
+                        cell.attrib.pop("t", None)
                         if clean(v):
                             if isinstance(v, (int, float)):
-                                E.SubElement(c, ns + "v").text = str(v)
+                                E.SubElement(cell, ns + "v").text = str(v)
                             else:
-                                c.set("t", "inlineStr")
+                                cell.set("t", "inlineStr")
                                 E.SubElement(
-                                    E.SubElement(c, ns + "is"), ns + "t"
+                                    E.SubElement(cell, ns + "is"), ns + "t"
                                 ).text = clean(v)
                     grid.append(row)
-                fil = E.Element(
-                    ns + "autoFilter",
-                    ref=f"A1:{'J' if main else 'M'}{max(2, len(lines) + 1)}",
-                )
-                existing = doc.find(ns + "autoFilter")
-                if existing is not None:
-                    doc.remove(existing)
-                grid.addnext(fil)
-                body = E.tostring(doc, encoding="UTF-8", xml_declaration=True)
-            out.writestr(path, body)
+            else:
+                dst.writestr(path, body)
+                continue
+            dst.writestr(path, E.tostring(doc, encoding="UTF-8", xml_declaration=True))
     return buf.getvalue()
 
 
@@ -373,6 +661,8 @@ def change(t, action, name, target, role="", city="", text="", note=None):
             label = re.sub(r"[- ]?空缺", "", label) or new.role or "岗位"
         new = replace(new, label=label)
     rows = [new if r == old else r for r in t.rows]
+    if action == "离职":
+        rows = clear_departures(rows, {target: name})
     if not old:
         rows.append(new)
     stamp = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
