@@ -5,13 +5,15 @@ import hashlib
 import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from html import escape
 from zipfile import ZipFile
 
 import streamlit as st
 
 from chart import COLORS, chart, ppt, units
-from panorama import panorama, panoramas
+from org_pptx import render_pptx
+from panorama import departments, panorama, panoramas
 from persistence import commit, confirmation, start
 from roster import BASE, TEMPLATE, change, parse, read, workbook
 
@@ -117,20 +119,21 @@ def image_src(data):
     return "data:image/svg+xml;base64," + base64.b64encode(data).decode()
 
 
-def all_departments(t):
-    if ss.get("panorama_version") != ss.current or "panoramas" not in ss:
-        pages = panoramas(t)
-        ss.panoramas = {page["root"]: page for page in pages}
-        ss.panorama_deck = ppt(t, pages, covers=False)
-        ss.panorama_version = ss.current
-    return ss.panoramas
+def department_deck(t):
+    # Streamlit runs deferred downloads outside the script thread. Bind the
+    # displayed roster at render time, and never read session state here.
+    return render_pptx(panoramas(t))
 
 
-def show_panorama(t, pages):
-    options = list(pages) + [
-        n.id for n in t.rows if n.id not in pages and (n.kind != "岗位" or t.kids[n.id])
+def show_panorama(t, department_ids):
+    options = list(department_ids) + [
+        n.id
+        for n in t.rows
+        if n.id not in department_ids and (n.kind != "岗位" or t.kids[n.id])
     ]
-    preferred = next((k for k in pages if t.by[k].label == "客户服务部"), options[0])
+    preferred = next(
+        (k for k in department_ids if t.by[k].label == "客户服务部"), options[0]
+    )
     if ss.get("focus", 2) > 2 and ss.focus - 2 < len(ss.pages):
         preferred = ss.pages[ss.focus - 2]["root"]
 
@@ -150,7 +153,7 @@ def show_panorama(t, pages):
         key="department_select",
         help="可输入名称搜索。选择上级部门时，图中包括下属部门、组别和人员。",
     )
-    page = pages.get(selected) or panorama(t, selected)
+    page = panorama(t, selected)
     title = page["title"]
     width = 5760 if len(page["boxes"]) > 110 else 3840
     image = svg(page, width)
@@ -167,7 +170,7 @@ def show_panorama(t, pages):
     left, right = st.columns(2)
     left.download_button(
         "下载当前全景 PPT",
-        ppt(t, [page], covers=False),
+        partial(render_pptx, [page]),
         title + ".pptx",
         mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
         on_click="ignore",
@@ -229,7 +232,7 @@ if "tree" not in ss:
     st.stop()
 v = ss.current
 t = ss.tree
-full_pages = all_departments(t)
+department_ids = {n.id: n for n in departments(t)}
 with st.sidebar:
     st.markdown("### 科林集团")
     st.caption("当前数据版本")
@@ -245,13 +248,13 @@ with st.sidebar:
     )
     st.download_button(
         "下载全部部门全景 PPT",
-        ss.panorama_deck,
+        partial(department_deck, t),
         "科林集团_各部门全景图.pptx",
         mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
         width="stretch",
         on_click="ignore",
     )
-    st.caption(f"共 {len(full_pages)} 页，每个部门或事业部一页。")
+    st.caption(f"共 {len(department_ids)} 页，每个部门或事业部一页。")
     st.download_button(
         "下载分页明细 PPT",
         ss.p,
@@ -289,7 +292,7 @@ st.title("组织架构管理")
 if ss.get("example"):
     st.info("当前为虚构示例。请在「导入 Excel」中载入真实名册。")
 st.caption(
-    f"{len(t.rows)} 个组织与岗位节点　·　{len(full_pages)} 张全景图　·　{len(ss.pages) + 2} 页分页明细　·　按名册状态统计，组织行不计入人数"
+    f"{len(t.rows)} 个组织与岗位节点　·　{len(department_ids)} 张全景图　·　{len(ss.pages) + 2} 页分页明细　·　按名册状态统计，组织行不计入人数"
 )
 for col, label in zip(st.columns(5), ["在职", "空缺", "待入职", "待离职", "组织"]):
     col.metric("仅组织" if label == "组织" else label, t.counts[label])
@@ -506,7 +509,7 @@ with view:
         key="chart_view",
     )
     if mode == "部门全景图":
-        show_panorama(t, full_pages)
+        show_panorama(t, department_ids)
     else:
         allpages = ss.pages
         nums = [p["page"] for p in allpages]
