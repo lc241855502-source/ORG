@@ -3,13 +3,15 @@
 import base64
 import hashlib
 import uuid
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from html import escape
 from zipfile import ZipFile
 
 import streamlit as st
 
-from chart import COLORS, chart, ppt
+from chart import COLORS, chart, ppt, units
+from panorama import panorama, panoramas
 from persistence import commit, confirmation, start
 from roster import BASE, TEMPLATE, change, parse, read, workbook
 
@@ -73,20 +75,31 @@ def save(t, expected, msg, focus=""):
     )
 
 
-def preview(p):
+_viewer = st.components.v2.component(
+    "org_panorama",
+    html='<div class="pano"></div>',
+    js=(BASE / "panorama_view.js").read_text(encoding="utf-8"),
+)
+
+
+def svg(p, width=3840):
+    scale = p.get("stroke", 1)
+    title_size = min(19, 268 / units(p["title"]))
     with ZipFile(BASE / "assets" / "theme.pptx") as z:
         bg = base64.b64encode(z.read("ppt/media/image2.jpeg")).decode("ascii")
     items = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" style="background:white;font-family:Microsoft YaHei,Noto Sans CJK SC,sans-serif"><image href="data:image/jpeg;base64,{bg}" width="960" height="540"/>',
-        f'<text x="920" y="42" font-size="18" font-weight="bold" text-anchor="end" fill="#b67c00">{escape(p["title"])}</text>',
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{width * 9 // 16}" viewBox="0 0 960 540" style="background:white;font-family:Microsoft YaHei,Noto Sans CJK SC,sans-serif"><image href="data:image/jpeg;base64,{bg}" width="960" height="540"/>',
+        f'<text x="920" y="42" font-size="{title_size}" font-weight="bold" text-anchor="end" fill="#b67c00">{escape(p["title"])}</text>',
     ]
     for a, b, c, d in p["lines"]:
-        items.append(f'<line x1="{a}" y1="{b}" x2="{c}" y2="{d}" stroke="#92a8bb"/>')
+        items.append(
+            f'<line x1="{a}" y1="{b}" x2="{c}" y2="{d}" stroke="#92a8bb" stroke-width="{scale}"/>'
+        )
     for box in p["boxes"] + p.get("labels", []):
         x, y, w, h, tx = [box[k] for k in ("x", "y", "w", "h", "tx")]
         bg, edge, ink = COLORS[box["style"]]
         items.append(
-            f'<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="#{bg}" stroke="#{edge or bg}"/>'
+            f'<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="#{bg}" stroke="#{edge or bg}" stroke-width="{scale}"/>'
         )
         pos = y + (h - sum(v[1] * 1.22 for v in tx)) / 2
         for label, size, bold in tx:
@@ -97,10 +110,79 @@ def preview(p):
     items.append(
         f'<text x="36" y="499" font-size="11" fill="#52677D">{escape(p["tip"])}</text></svg>'
     )
-    st.image(
-        "data:image/svg+xml;base64,"
-        + base64.b64encode("".join(items).encode()).decode(),
+    return "".join(items).encode()
+
+
+def image_src(data):
+    return "data:image/svg+xml;base64," + base64.b64encode(data).decode()
+
+
+def all_departments(t):
+    if ss.get("panorama_version") != ss.current or "panoramas" not in ss:
+        pages = panoramas(t)
+        ss.panoramas = {page["root"]: page for page in pages}
+        ss.panorama_deck = ppt(t, pages, covers=False)
+        ss.panorama_version = ss.current
+    return ss.panoramas
+
+
+def show_panorama(t, pages):
+    options = list(pages) + [
+        n.id for n in t.rows if n.id not in pages and (n.kind != "岗位" or t.kids[n.id])
+    ]
+    preferred = next((k for k in pages if t.by[k].label == "客户服务部"), options[0])
+    if ss.get("focus", 2) > 2 and ss.focus - 2 < len(ss.pages):
+        preferred = ss.pages[ss.focus - 2]["root"]
+
+    frequencies = Counter(t.by[k].label for k in options)
+
+    def option(k):
+        n = t.by[k]
+        if frequencies[n.label] == 1:
+            return n.label
+        return f"{n.label}　·　{t.paths[k].rsplit(' > ', 1)[0]}　({k})"
+
+    selected = st.selectbox(
+        "选择部门、区域或小组",
+        options,
+        format_func=option,
+        index=options.index(preferred) if preferred in options else 0,
+        key="department_select",
+        help="可输入名称搜索。选择上级部门时，图中包括下属部门、组别和人员。",
+    )
+    page = pages.get(selected) or panorama(t, selected)
+    title = page["title"]
+    width = 5760 if len(page["boxes"]) > 110 else 3840
+    image = svg(page, width)
+    _viewer(
+        data={
+            "title": title,
+            "caption": f"{t.by[selected].label}　·　在职 {page['staff']} 人",
+            "src": image_src(image),
+            "revision": ss.current + "_" + selected,
+            "width": width,
+        },
+        key="panorama_canvas",
+    )
+    left, right = st.columns(2)
+    left.download_button(
+        "下载当前全景 PPT",
+        ppt(t, [page], covers=False),
+        title + ".pptx",
+        mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        on_click="ignore",
         width="stretch",
+    )
+    right.download_button(
+        "下载矢量图 SVG",
+        image,
+        title + ".svg",
+        mime="image/svg+xml",
+        on_click="ignore",
+        width="stretch",
+    )
+    st.caption(
+        "双击放大，拖动查看。金色框为当前部门，浅绿色侧框为直属助理或秘书。人数含本部门和全部下属的在职人员。"
     )
 
 
@@ -147,6 +229,7 @@ if "tree" not in ss:
     st.stop()
 v = ss.current
 t = ss.tree
+full_pages = all_departments(t)
 with st.sidebar:
     st.markdown("### 科林集团")
     st.caption("当前数据版本")
@@ -161,7 +244,16 @@ with st.sidebar:
         on_click="ignore",
     )
     st.download_button(
-        "下载 PowerPoint",
+        "下载全部部门全景 PPT",
+        ss.panorama_deck,
+        "科林集团_各部门全景图.pptx",
+        mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        width="stretch",
+        on_click="ignore",
+    )
+    st.caption(f"共 {len(full_pages)} 页，每个部门或事业部一页。")
+    st.download_button(
+        "下载分页明细 PPT",
         ss.p,
         "科林集团组织架构图.pptx",
         mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -197,7 +289,7 @@ st.title("组织架构管理")
 if ss.get("example"):
     st.info("当前为虚构示例。请在「导入 Excel」中载入真实名册。")
 st.caption(
-    f"{len(t.rows)} 个组织与岗位节点　·　{len(ss.pages) + 2} 页架构图　·　按名册状态统计，组织行不计入人数"
+    f"{len(t.rows)} 个组织与岗位节点　·　{len(full_pages)} 张全景图　·　{len(ss.pages) + 2} 页分页明细　·　按名册状态统计，组织行不计入人数"
 )
 for col, label in zip(st.columns(5), ["在职", "空缺", "待入职", "待离职", "组织"]):
     col.metric("仅组织" if label == "组织" else label, t.counts[label])
@@ -406,20 +498,30 @@ def handle():
 with edit:
     handle()
 with view:
-    allpages = ss.pages
-    nums = [p["page"] for p in allpages]
-    focus = ss.get("focus", 2)
-    page = st.selectbox(
-        "按部门定位",
-        nums,
-        index=nums.index(focus) if focus in nums else 0,
-        format_func=lambda i: allpages[i - 2]["title"],
-        key="chart" + v,
+    mode = st.radio(
+        "查看方式",
+        ["部门全景图", "分页明细"],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="chart_view",
     )
-    preview(ss.pages[page - 2])
-    st.caption(
-        "浅绿色表示空缺，浅黄色表示待入职或待离职。括号数字沿用参考编制，金色框为本页上级。"
-    )
+    if mode == "部门全景图":
+        show_panorama(t, full_pages)
+    else:
+        allpages = ss.pages
+        nums = [p["page"] for p in allpages]
+        focus = ss.get("focus", 2)
+        page = st.selectbox(
+            "按部门定位",
+            nums,
+            index=nums.index(focus) if focus in nums else 0,
+            format_func=lambda i: allpages[i - 2]["title"],
+            key="chart" + v,
+        )
+        st.image(image_src(svg(ss.pages[page - 2])), width="stretch")
+        st.caption(
+            "浅绿色表示空缺，浅黄色表示待入职或待离职。括号数字沿用参考编制，金色框为本页上级。"
+        )
 with find:
     q = st.text_input("按姓名、部门、地点或编号搜索").strip().lower()
     states = st.multiselect("状态筛选", ["在职", "空缺", "待入职", "待离职", "组织"])

@@ -528,19 +528,19 @@ def transform(x, y, w, h):
     return f'<a:xfrm><a:off x="{em(x)}" y="{em(y)}"/><a:ext cx="{em(w)}" cy="{em(h)}"/></a:xfrm>'
 
 
-def shape(num, x, y, w, h, tx, style, id="", align="ctr"):
+def shape(num, x, y, w, h, tx, style, id="", align="ctr", stroke_scale=1):
     fill, stroke, ink = COLORS[style]
     paras = ""
     for text, fs, b in tx:
         paras += f'<a:p><a:pPr algn="{align}"><a:lnSpc><a:spcPct val="100000"/></a:lnSpc><a:spcBef><a:spcPts val="0"/></a:spcBef><a:spcAft><a:spcPts val="0"/></a:spcAft></a:pPr><a:r><a:rPr lang="zh-CN" sz="{round(fs * 75)}" b="{int(b)}">{solid(ink)}<a:latin typeface="Microsoft YaHei"/><a:ea typeface="微软雅黑"/></a:rPr><a:t>{escape(text)}</a:t></a:r></a:p>'
-    return f'<p:sp><p:nvSpPr><p:cNvPr id="{num}" name="{escape(id or style)}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>{transform(x, y, w, h)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>{solid(fill)}<a:ln w="10160">{solid(stroke)}</a:ln></p:spPr><p:txBody><a:bodyPr wrap="none" lIns="0" rIns="0" tIns="0" bIns="0" anchor="ctr"><a:noAutofit/></a:bodyPr><a:lstStyle/>{paras}</p:txBody></p:sp>'
+    return f'<p:sp><p:nvSpPr><p:cNvPr id="{num}" name="{escape(id or style)}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>{transform(x, y, w, h)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>{solid(fill)}<a:ln w="{round(10160 * stroke_scale)}">{solid(stroke)}</a:ln></p:spPr><p:txBody><a:bodyPr wrap="none" lIns="0" rIns="0" tIns="0" bIns="0" anchor="ctr"><a:noAutofit/></a:bodyPr><a:lstStyle/>{paras}</p:txBody></p:sp>'
 
 
-def connection(num, x, y, u, v):
-    return f'<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="{num}" name="连线 {num}"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr>{transform(min(x, u), min(y, v), abs(x - u), abs(y - v))}<a:prstGeom prst="line"><a:avLst/></a:prstGeom><a:ln w="10500">{solid("92A8BB")}</a:ln></p:spPr></p:cxnSp>'
+def connection(num, x, y, u, v, stroke_scale=1):
+    return f'<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="{num}" name="连线 {num}"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr>{transform(min(x, u), min(y, v), abs(x - u), abs(y - v))}<a:prstGeom prst="line"><a:avLst/></a:prstGeom><a:ln w="{round(10500 * stroke_scale)}">{solid("92A8BB")}</a:ln></p:spPr></p:cxnSp>'
 
 
-def ppt(t, pages=None):
+def ppt(t, pages=None, *, covers=True):
     if pages is None:
         pages = chart(t)
     buf = BytesIO()
@@ -570,8 +570,9 @@ def ppt(t, pages=None):
         for el in list(tt):
             if el.get("PartName", "").startswith(("/ppt/slides/", "/ppt/notesSlides/")):
                 tt.remove(el)
-        for i, p in enumerate([None] + pages + [None], 1):
-            k = 1 if i == 1 else (2 if p else 3)
+        slides = [None] + pages + [None] if covers else pages
+        for i, p in enumerate(slides, 1):
+            k = 2 if p else (1 if i == 1 else 3)
             file = f"ppt/slides/slide{i}.xml"
             E.SubElement(
                 ids,
@@ -601,7 +602,7 @@ def ppt(t, pages=None):
             for el in slide.findall(".//{" + P + "}extLst"):
                 el.getparent().remove(el)
             items = []
-            if i == 1:
+            if not p and i == 1:
                 items.append(
                     shape(
                         4,
@@ -644,10 +645,17 @@ def ppt(t, pages=None):
                         align="l",
                     )
                 )
-                items.extend(connection(j, *ln) for j, ln in enumerate(p["lines"], 10))
+                scale = p.get("stroke", 1)
                 items.extend(
-                    shape(j, **b)
-                    for j, b in enumerate(p["boxes"] + p.get("labels", []), 1000)
+                    connection(j, *ln, stroke_scale=scale)
+                    for j, ln in enumerate(p["lines"], 10)
+                )
+                items.extend(
+                    shape(j, **b, stroke_scale=scale)
+                    for j, b in enumerate(
+                        p["boxes"] + p.get("labels", []),
+                        max(1000, len(p["lines"]) + 11),
+                    )
                 )
             wrapper = E.fromstring(
                 (f'<x xmlns:p="{P}" xmlns:a="{A}">' + "".join(items) + "</x>").encode()
