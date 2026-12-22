@@ -11,11 +11,12 @@ from zipfile import ZipFile
 
 import streamlit as st
 
+from changes import CANCEL, cancellation_targets, change, destinations, parse
 from chart import COLORS, chart, ppt, units
 from org_pptx import render_pptx
 from panorama import departments, panorama, panoramas
 from persistence import commit, confirmation, start
-from roster import BASE, TEMPLATE, change, parse, read, workbook
+from roster import BASE, TEMPLATE, manager, read, workbook
 
 st.set_page_config(page_title="科林集团 · 组织架构", layout="wide")
 st.markdown(
@@ -192,7 +193,9 @@ def show_panorama(t, department_ids):
 start(export)
 if "tree" not in ss:
     st.title("科林集团组织架构管理")
-    st.write("上传名册后，即可预览架构图、登记入离职，并生成新版 Excel 和 PowerPoint。")
+    st.write(
+        "上传名册后，即可预览架构图、登记入职、离职或岗位取消，并生成新版 Excel 和 PowerPoint。"
+    )
     if ss.get("temporary"):
         st.warning("浏览器存储不可用，仅本次会话有效，请下载备份。")
     else:
@@ -309,11 +312,88 @@ def label(k):
     return "  ·  ".join(x for x in [k, t.paths[k], r.role, r.city, r.name] if x)
 
 
+def cancel_form(text, uid):
+    try:
+        matches = cancellation_targets(t, text)
+    except ValueError as err:
+        st.warning(str(err))
+        return
+    if len(matches) > 1:
+        st.info(f"匹配到 {len(matches)} 个岗位，请按部门和编号选择一个。")
+    target = st.selectbox(
+        "要取消的岗位",
+        [r.id for r in matches],
+        index=0 if len(matches) == 1 else None,
+        format_func=lambda k: f"{label(k)}  ·  {t.by[k].state}",
+        key=uid + "position",
+        placeholder="搜索编号、部门、姓名或职务",
+    )
+    if not target:
+        return
+    old = t.by[target]
+    reassign_to = ""
+    if old.kind == "岗位" and t.kids[target]:
+        st.info("此岗位有直接下属，请指定他们的新上级。下属及其团队将一起保留。")
+        st.write("、".join(f"{r.label} {r.name}" for r in t.kids[target]))
+        reassign_to = st.selectbox(
+            "下属转至",
+            destinations(t, old),
+            index=None,
+            format_func=label,
+            key=uid + target + "move",
+            placeholder="选择新的上级部门、组或管理岗位",
+        )
+        if not reassign_to:
+            return
+    try:
+        updated, _ = change(
+            t, CANCEL, old.name, target, text=text, reassign_to=reassign_to
+        )
+    except ValueError as err:
+        st.warning(str(err))
+        return
+    st.write(t.paths[target])
+    st.write(
+        "　".join(x for x in (old.name, old.role, old.city, old.state, target) if x)
+    )
+    if old.kind == "岗位":
+        effect = "将从当前名册和架构图移除这条岗位记录，不留空岗。"
+    else:
+        effect = f"将取消负责人岗位，保留「{old.label}」及其全部下属，不留负责人空岗。"
+    count = t.counts[old.state]
+    st.warning(
+        f"{effect} {old.state}人数 {count} → {count - 1}。"
+        if old.state != "空缺"
+        else f"{effect} 空岗数 {count} → {count - 1}。在职人数不变。"
+    )
+    cleared = sum(
+        bool(manager(r.note)) and not manager(updated.by[r.id].note)
+        for r in t.rows
+        if r.id != target and r.id in updated.by
+    )
+    if cleared:
+        st.info(f"将清空 {cleared} 条失效的直属上级记录，请在调整后核对汇报关系。")
+    if st.button(
+        "确认取消岗位并保存" if "vault_key" in ss else "确认取消岗位并生成文件",
+        type="primary",
+        key=uid + target + reassign_to + "remove",
+    ):
+        try:
+            save(
+                updated,
+                v,
+                f"已取消岗位 {target}（{old.name} · {old.role or old.label}），未保留空岗。",
+                target if target in updated.by else (reassign_to or old.parent),
+            )
+        except ValueError as err:
+            st.error(str(err))
+
+
 def handle():
     with st.form("entry" + v):
         text = st.text_input(
-            "输入一条已生效的入职或离职消息",
-            placeholder="例如「新增张三，部门人力资源部，岗位专员，地点上海」或「李四离职了」",
+            "输入一条已生效的入职、离职或岗位取消消息",
+            placeholder="例如「新增张三，部门人力资源部，岗位专员，地点上海」「李四离职了」或「王五岗位取消」",
             max_chars=150,
         )
         go = st.form_submit_button("识别变动", type="primary")
@@ -325,7 +405,7 @@ def handle():
             st.warning(str(err))
     if "draft" not in ss:
         st.caption(
-            "按回车识别。每次处理一条，确认后才保存。离职会把岗位留为空缺，并保留下属关系。"
+            "离职保留空岗。岗位取消不留空岗。可输入「取消空岗 N0004」，也可直接输入「岗位取消」再搜索。每次处理一个岗位，确认后生效。"
         )
         if t.log:
             st.markdown("#### 最近登记")
@@ -355,11 +435,14 @@ def handle():
     text, (action, name, ident, hint, job, city), uid = ss.draft
     left, right = st.columns([6, 1])
     left.markdown("#### 核对变动")
-    if right.button("取消", key=uid + "cancel"):
+    if right.button("放弃本次" if action == CANCEL else "取消", key=uid + "cancel"):
         ss.pop("draft", None)
         st.rerun()
-    st.write("已识别", name, " · ", action)
+    st.write("已识别", " · ".join(filter(None, [name, action])))
     st.caption("待确认的原句　" + text)
+    if action == CANCEL:
+        cancel_form(text, uid)
+        return
     if action == "离职":
         opts = [
             r.id for r in t.rows if r.name == name and r.state in ("在职", "待离职")

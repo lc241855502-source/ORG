@@ -11,6 +11,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from lxml import etree as E
 from openpyxl import load_workbook
 
+from changes import change as change, nextid, parse as parse
+
 BASE = Path(__file__).resolve().parent
 TEMPLATE = BASE / "assets" / "example.xlsx"
 HEADER = "姓名 职务 地点 状态 节点名称 上级编号 编号 类型 参考编制 备注".split()
@@ -40,13 +42,6 @@ class Node:
 
 def nid(i):
     return f"N{i:04d}"
-
-
-def nextid(items):
-    return (
-        max((int(x.id[1:]) for x in items if re.fullmatch(r"N\d+", x.id)), default=0)
-        + 1
-    )
 
 
 class Tree:
@@ -132,15 +127,15 @@ def read(data):
             Node(*(v if i == 8 else clean(v) for i, v in enumerate(line)))
             for line in vals
         ]
-        num = nextid(rows)
+        if "变动记录" in book:
+            logs = list(records("变动记录", 2, 13))
+        num = nextid(rows, logs)
         for i, r in enumerate(rows):
             if not r.id:
                 rows[i] = replace(r, id=nid(num))
                 num += 1
             if r.state == "空缺" and not r.name:
                 rows[i] = replace(rows[i], name="TBH")
-        if "变动记录" in book:
-            logs = list(records("变动记录", 2, 13))
     elif "组织架构表" in book:
         vals = list(records("组织架构表", 3, 12))
 
@@ -357,7 +352,7 @@ def read_simple(records):
         short[base.by[k].label].append(k)
     entries = {}
     new = []
-    group_counter = nextid(structure)
+    group_counter = nextid(structure, logs)
     added_groups = []
     for i, values in enumerate(vals, 2):
         if legacy:
@@ -487,7 +482,7 @@ def read_simple(records):
                 label=label,
             )
         )
-    counter = nextid(structure)
+    counter = nextid(structure, logs)
     for name, dep, role, city, boss, state in new:
         boss = boss or nearest(dep)
         rows.append(
@@ -613,174 +608,3 @@ def workbook(t):
                 continue
             dst.writestr(path, E.tostring(doc, encoding="UTF-8", xml_declaration=True))
     return buf.getvalue()
-
-
-def parse(text, t):
-    """只解析单一、明确的入离职语句，其他情况由表单补足。"""
-    s = text.strip().strip("。！!")
-    if re.search(
-        r"待入职|待离职|暂|取消|不|没|计划|将|拟|下周|明天|下月|后天|打算|尚未|未入职|未离职|准备|考虑|想要|要离职|要入职|月底|等到|预计|可能|如果|是否|[？?；;\n]|[0-9]月",
-        s,
-    ):
-        raise ValueError(
-            "请只登记已经生效的一项变动。未来变动请在 Excel 中标为待入职或待离职。"
-        )
-    # 把单人增减的常见说法转换成入职、离职句式，再走原有核对流程。
-    if not re.search(r"入职|离职|已离开|加入", s):
-        matched = re.fullmatch(
-            r"(?:请帮我|麻烦|请)?(增加|新增|减少|减员|移除|添加)(?:一名|一位)?(?:员工|同事|人员)?[：: ]*([^，,。]+)(.*)",
-            s,
-        )
-        if matched:
-            verb, person, detail = matched.groups()
-            action = "离职" if verb in ("减少", "减员", "移除") else "入职"
-            if re.search(r"和|以及|一起|还有|、|跟", person) and not any(
-                r.name == person for r in t.rows
-            ):
-                raise ValueError("一次请只登记一人。")
-            if (
-                action == "离职"
-                and detail
-                and not re.fullmatch(r"[,，]\s*(?:编号)?[Nn]\d+", detail)
-            ):
-                raise ValueError("请只写一位离职者的姓名，可附上岗位编号。")
-            s = person.strip() + action + detail
-    verbs = re.findall("入职|离职|已离开|加入", s)
-    if len(verbs) != 1:
-        raise ValueError("一次请写一人，例如「张三入职了」或「张三离职了」。")
-    action = "离职" if verbs[0] in ("离职", "已离开") else "入职"
-    start, rest = s.split(verbs[0], 1)
-    start = re.sub(r"(今天|已经|正式|现已|刚刚|已|，|,|\s)+$", "", start).strip()
-    start = re.sub(
-        r"^(请帮我登记|请登记|今天|员工|新员工|同事|请把|请将|请帮我把)", "", start
-    )
-    rest = re.sub(r"^[了，,：:\s]+", "", rest)
-    ids = re.findall(r"\bN\d+\b", s, re.I) or re.findall(r"N\d+", s, re.I)
-    ident = ids[0].upper() if ids else ""
-    if ident and ident not in t.by:
-        raise ValueError("未找到该编号。")
-    name = start or re.split("[，,、 ]", rest)[0]
-    name = re.sub(r"N\d+|[（）()，,：:]", "", name, flags=re.I).strip()
-    if re.search(r"和|以及|还有|、|跟", start) and not any(
-        r.name == name for r in t.rows
-    ):
-        raise ValueError("一次请只登记一人。")
-    if action == "离职" or not start:
-        matches = {
-            r.name
-            for r in t.rows
-            if r.name
-            and r.name not in VAC
-            and (name.endswith(r.name) or name == r.name)
-        }
-        if len(matches) == 1:
-            name = matches.pop()
-    if action == "入职" and re.search(r"[,，、]", start):
-        raise ValueError("请只在句首写一位入职者姓名。")
-    if re.search(r"和|以及|同时|还有|及其|跟|一起|两人", name) and not any(
-        r.name == name for r in t.rows
-    ):
-        raise ValueError("一次请只登记一人。")
-    if (
-        not re.fullmatch(r"[\u3400-\u9fff·]{2,12}|[A-Za-z .-]{2,30}", name)
-        or name in VAC
-        or "、" in s
-    ):
-        raise ValueError(
-            "请把姓名放在句首，例如「张三入职人力资源部，担任专员，地点上海」。"
-        )
-    role = re.search(
-        r"(?:岗位为?|担任|职务为?|任职|任|职位为?)[：:\s]*([^，,。\s]+)", rest
-    )
-    city = re.search(
-        r"(?:工作地点|地点|工作地|驻地|工作城市|城市|工作在)[为在：:\s]*([^，,。\s]+)",
-        rest,
-    )
-    place = (
-        city[1]
-        if city
-        else next(
-            (
-                x
-                for x in sorted(
-                    {r.city for r in t.rows if r.city}, key=len, reverse=True
-                )
-                if x in re.split("[，, ]", rest)
-            ),
-            "",
-        )
-    )
-    hints = [
-        r
-        for r in t.rows
-        if r.label and r.label in s and r.label != name and r.kind != "岗位"
-    ]
-    # A short group name can follow much longer parent names. Prefer the
-    # candidate whose organizational ancestors also occur in the request.
-    # Equally good matches require the operator to choose in the form.
-    mentioned = {r.id for r in hints}
-
-    def rank(r):
-        ancestor = r.parent
-        matches = 0
-        while ancestor:
-            matches += ancestor in mentioned
-            ancestor = t.by[ancestor].parent
-        return (matches, len(r.label))
-
-    best = max(map(rank, hints), default=None)
-    exact = [r for r in hints if rank(r) == best]
-    hint = exact[0].id if len(exact) == 1 else ""
-    return action, name, ident, hint, role[1] if role else "", place
-
-
-def change(t, action, name, target, role="", city="", text="", note=None):
-    old = t.by[target]
-    if action == "离职":
-        if old.name != name or old.state not in ("在职", "待离职"):
-            raise ValueError("请选定在职或待离职的对应任职记录。")
-        new = replace(old, name="TBH", state="空缺", note="")
-    else:
-        if action == "新增":
-            if not role:
-                raise ValueError("新增岗位需要填写职务。")
-            new = Node(
-                name, role, city, "在职", role, target, nid(nextid(t.rows)), "岗位"
-            )
-            old = None
-        else:
-            if not (
-                old.state == "空缺" or (old.state == "待入职" and old.name == name)
-            ):
-                raise ValueError("仅可填补空缺或确认同名待入职。")
-            new = replace(
-                old,
-                name=name,
-                state="在职",
-                role=role or old.role,
-                city=city or old.city,
-                note="",
-            )
-    if note is not None:
-        new = replace(new, note=note)
-    if action == "新增" and not manager(new.note):
-        leader = t.by[target]
-        if leader.name and leader.state in ("在职", "待离职"):
-            new = replace(new, note=manager_note(new.note, leader.name, False))
-    if old and old.kind == "岗位":
-        label = old.label
-        if old.name in label:
-            label = label.replace(old.name, "").strip("- ") or new.role or "岗位"
-        if action != "离职":
-            label = re.sub(r"[- ]?空缺", "", label) or new.role or "岗位"
-        new = replace(new, label=label)
-    rows = [new if r == old else r for r in t.rows]
-    if action == "离职":
-        rows = clear_departures(rows, {target: name})
-    if not old:
-        rows.append(new)
-    stamp = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
-    event = [stamp, action, new.id, new.label]
-    for key in ["name", "state", "role", "city"]:
-        event.extend([getattr(old, key, ""), getattr(new, key)])
-    return Tree(rows, t.log + [event + [text]]), new
