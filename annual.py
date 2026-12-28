@@ -205,3 +205,31 @@ def normalize(t):
             label=n.role or ("招聘中" if n.state == "空缺" else "岗位待定"),
         )
     return Tree(ordered.values(), t.log)
+
+
+def demo_plan():
+    """Exercise the same multi-sheet import as a planning workbook without real data."""
+    from io import BytesIO
+    from openpyxl import Workbook
+    from roster import STAFF_HEADER
+
+    book = Workbook()
+    book.active.title = "人员名册"
+    book.active.append(STAFF_HEADER[:9])
+    book.active.append(["示例甲", "旧部门", "", "", "", "经理", "上海", "", "在职"])
+    tab = book.create_sheet("27年人员名册")
+    tab.append(STAFF_HEADER[:9])
+    tab.append(["示例甲", "示例业务部", "", "", "", "业务总监", "上海", "", "在职"])
+    tab.append(
+        ["示例乙", "示例业务部", "东区", "一组", "", "工程师", "杭州", "示例甲", "在职"]
+    )
+    tab.append(
+        ["TBH", "示例业务部", "东区", "一组", "", "工程师", "上海", "示例甲", "空缺"]
+    )
+    tab.append(["示例甲", "示例支持部", "", "", "", "负责人", "上海", "", "兼任"])
+    tab.append(
+        ["示例丙或示例丁", "示例支持部", "", "", "", "专员", "北京", "", "人选待定"]
+    )
+    buf = BytesIO()
+    book.save(buf)
+    return buf.getvalue()

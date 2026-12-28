@@ -1,3 +1,4 @@
+# Annual roster release. Rebuild the Cloud process with the matching workbook reader.
 streamlit==1.53.1
 openpyxl==3.1.5
 lxml>=5.3,<7

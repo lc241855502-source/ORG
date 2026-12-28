@@ -3,7 +3,7 @@ import unittest
 
 from openpyxl import Workbook, load_workbook
 
-from annual import counts, normalize, read_plan, year
+from annual import counts, demo_plan, normalize, read_plan, year
 from annual_chart import annual_pages, display_tree
 from changes import CANCEL, change
 from roster import STAFF_HEADER, read, workbook
@@ -48,6 +48,13 @@ class AnnualTest(unittest.TestCase):
         self.assertNotIn("旧组", t.paths["N0001"])
         self.assertEqual(t.by["N0001"].group, "旧组")
         self.assertEqual(next(r.role for r in t.rows if r.state == "空缺"), "专员")
+
+    def test_annual_demo(self):
+        t = read(demo_plan())
+        self.assertEqual(year(t), "2027")
+        self.assertEqual(len(annual_pages(t)), 3)
+        self.assertEqual(counts(t.rows)["HC"], 4)
+        self.assertEqual(read(workbook(t)).rows, t.rows)
 
     def test_latest_and_change_path(self):
         wb = load_workbook(BytesIO(workbook(fixture())))

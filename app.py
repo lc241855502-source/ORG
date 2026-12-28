@@ -10,6 +10,7 @@ from html import escape
 from zipfile import ZipFile
 
 import streamlit as st
+import roster
 
 from changes import CANCEL, cancellation_targets, change, destinations, parse
 from chart import COLORS, ppt, units
@@ -213,6 +214,14 @@ def show_panorama(t, department_ids):
     )
 
 
+# Streamlit Cloud can refresh the entry point before cached helpers.
+# Never fall back to a previous-year sheet during a rolling update.
+if not hasattr(roster, "read_plan"):
+    st.warning(
+        "名册模块正在更新，请稍后刷新。如仍看到此提示，请管理员在 Streamlit 中选择 Reboot app。"
+    )
+    st.stop()
+
 start(export)
 if "tree" not in ss:
     st.title("科林集团组织架构管理")
@@ -237,12 +246,22 @@ if "tree" not in ss:
     incoming = st.file_uploader(
         "选择人员名册、旧版名册或原路径版 Excel", type=["xlsx"], key="start_upload"
     )
-    example = st.button("试用虚构示例", disabled=incoming is not None)
+    with st.container(horizontal=True):
+        example = st.button("试用虚构示例", disabled=incoming is not None)
+        try_annual = st.button("试用年度名册示例", disabled=incoming is not None)
+    example = example or try_annual
     if incoming is not None or example:
         try:
-            initial = read(
-                incoming.getvalue() if incoming is not None else TEMPLATE.read_bytes()
-            )
+            if try_annual:
+                from annual import demo_plan
+
+                initial = read(demo_plan())
+            else:
+                initial = read(
+                    incoming.getvalue()
+                    if incoming is not None
+                    else TEMPLATE.read_bytes()
+                )
             x, p, pages = export(initial)
             if read(x).rows != initial.rows:
                 raise ValueError("名册回读不一致，请核对格式。")
