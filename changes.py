@@ -293,7 +293,13 @@ def change(
     if action not in ("新增", "入职", "离职"):
         raise ValueError("无法识别的变动类型。")
     if action == "离职":
-        if old.name != name or old.state not in ("在职", "待离职"):
+        if old.name != name or old.state not in (
+            "在职",
+            "待离职",
+            "兼任",
+            "兼任待核",
+            "多岗待核",
+        ):
             raise ValueError("请选定在职或待离职的对应任职记录。")
         new = replace(old, name="TBH", state="空缺", note="")
     else:

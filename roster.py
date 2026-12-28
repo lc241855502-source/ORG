@@ -11,6 +11,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from lxml import etree as E
 from openpyxl import load_workbook
 
+from annual import SHEET, plan_data, read_plan, year
 from changes import change as change, nextid, parse as parse
 
 BASE = Path(__file__).resolve().parent
@@ -35,6 +36,7 @@ class Node:
     kind: str
     hc: object = ""
     note: str = ""
+    group: str = ""
 
     def asrow(self):
         return dict(zip(HEADER, astuple(self)))
@@ -61,7 +63,17 @@ class Tree:
                 c in str(v) for v in astuple(r) for c in ["\r", "\n"] if v != r.note
             ):
                 raise ValueError(f"{r.id} 除备注外请勿在单元格内换行。")
-            if r.state not in ["组织", "在职", "待离职", "待入职", "空缺"]:
+            if r.state not in [
+                "组织",
+                "在职",
+                "待离职",
+                "待入职",
+                "空缺",
+                "兼任",
+                "兼任待核",
+                "多岗待核",
+                "人选待定",
+            ]:
                 raise ValueError(f"{r.id} 状态无效。离职请登记为空缺。")
             if r.state == "组织" and (r.name or r.kind == "岗位"):
                 raise ValueError(f"{r.id} 仅无姓名的组织行可以使用「组织」。")
@@ -109,6 +121,32 @@ def read(data):
         for line in book[sheet].iter_rows(min_row=start, max_col=n, values_only=True):
             if any(clean(c) for c in line):
                 yield [c if c is not None else "" for c in line]
+
+    annual_sheets = [s for s in book.sheetnames if SHEET.fullmatch(s)]
+    if "规划人员名册" in book:
+        annual_sheets.append("规划人员名册")
+    if (
+        annual_sheets
+        or ("人员名册" in book and "制图结构" not in book)
+        or (
+            len(book.sheetnames) == 1
+            and next(records(book.sheetnames[0], 1, 9), []) == STAFF_HEADER[:9]
+        )
+    ):
+        try:
+            active = (
+                max(
+                    annual_sheets,
+                    key=lambda s: (
+                        int(SHEET.fullmatch(s)[1]) if SHEET.fullmatch(s) else 0
+                    ),
+                )
+                if annual_sheets
+                else ("人员名册" if "人员名册" in book else book.sheetnames[0])
+            )
+            return read_plan(records, active, book.sheetnames)
+        finally:
+            book.close()
 
     if "人员名册" in book:
         try:
@@ -529,9 +567,10 @@ def workbook(t):
     from copy import deepcopy
 
     ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
-    data = simple_data(t)
+    period = year(t)
+    data = plan_data(t) if period else simple_data(t)
     last = max(2, len(data[0]) + 1)
-    _, ranges = dropdowns(organization_fields(t))
+    ranges = {} if period else dropdowns(organization_fields(t))[1]
     buf = BytesIO()
     with (
         ZipFile(BASE / "assets" / "staff-template.xlsx") as seed,
@@ -543,6 +582,11 @@ def workbook(t):
                 doc = E.fromstring(body)
                 for sheet in doc.find(ns + "sheets")[1:]:
                     sheet.set("state", "hidden")
+                if period:
+                    doc.find(ns + "sheets")[0].set(
+                        "name",
+                        f"{period}年人员名册" if period.isdigit() else "规划人员名册",
+                    )
                 names = E.SubElement(doc, ns + "definedNames")
                 for key, ref in ranges.items():
                     E.SubElement(
@@ -561,7 +605,27 @@ def workbook(t):
                     grid.remove(row)
                 if idx == 0:
                     doc.find(ns + "cols")[-1].set("hidden", "1")
-                    for rule in doc.find(ns + "dataValidations"):
+                    rules = doc.find(ns + "dataValidations")
+                    if period:
+                        for rule in list(rules):
+                            if rule.get("sqref").startswith("I"):
+                                rule.find(
+                                    ns + "formula1"
+                                ).text = '"在职,待入职,待离职,离职,空缺,人选待定,兼任,兼任待核,多岗待核"'
+                                rule.set(
+                                    "prompt",
+                                    "年度名册按可见部门路径绘图。兼任不重复计编，多岗待核暂按岗位计编。",
+                                )
+                                rule.set("showInputMessage", "1")
+                            else:
+                                rules.remove(rule)
+                        rules.set("count", str(len(rules)))
+                        for col in doc.find(ns + "cols"):
+                            if int(col.get("min")) in (1, 2, 3, 4, 9):
+                                col.set(
+                                    "width", "25" if col.get("min") != "9" else "16"
+                                )
+                    for rule in [] if period else rules:
                         rule.set("showInputMessage", "1")
                         rule.set("showErrorMessage", "1")
                         rule.set("allowBlank", "1")

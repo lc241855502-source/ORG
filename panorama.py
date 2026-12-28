@@ -167,7 +167,7 @@ def _text(t, n, root, w, h):
         parts = [n.label]
     else:
         who = join(n.name, n.role)
-        if not who:
+        if not who and not t.root.note.startswith("年度名册 "):
             bosses = {manager(c.note) for c in t.kids[n.id]}
             if "主管待定" in n.note:
                 who = "主管待定"

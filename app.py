@@ -12,9 +12,11 @@ from zipfile import ZipFile
 import streamlit as st
 
 from changes import CANCEL, cancellation_targets, change, destinations, parse
-from chart import COLORS, chart, ppt, units
+from chart import COLORS, ppt, units
+from annual import ACTIVE, counts, normalize, reference, year
+from annual_chart import annual_pages, details, overview, page_for
 from org_pptx import render_pptx
-from panorama import departments, panorama, panoramas
+from panorama import departments, panoramas
 from persistence import commit, confirmation, start
 from roster import BASE, TEMPLATE, manager, read, workbook
 
@@ -39,11 +41,12 @@ def version():
 
 
 def export(t):
-    pages = chart(t)
+    pages = details(t)
     return workbook(t), ppt(t, pages), pages
 
 
 def save(t, expected, msg, focus=""):
+    t = normalize(t)
     x, p, pages = export(t)
     if read(x).rows != t.rows:
         raise ValueError("名册回读不一致，请检查格式。")
@@ -123,18 +126,26 @@ def image_src(data):
 def department_deck(t):
     # Streamlit runs deferred downloads outside the script thread. Bind the
     # displayed roster at render time, and never read session state here.
-    return render_pptx(panoramas(t))
+    return render_pptx(annual_pages(t) if year(t) else panoramas(t))
 
 
 def show_panorama(t, department_ids):
-    options = list(department_ids) + [
-        n.id
-        for n in t.rows
-        if n.id not in department_ids and (n.kind != "岗位" or t.kids[n.id])
-    ]
+    options = (
+        ([t.root.id] if year(t) else [])
+        + list(department_ids)
+        + [
+            n.id
+            for n in t.rows
+            if n.id not in department_ids
+            and not (year(t) and n == t.root)
+            and (n.kind != "岗位" or t.kids[n.id])
+        ]
+    )
     preferred = next(
         (k for k in department_ids if t.by[k].label == "客户服务部"), options[0]
     )
+    if year(t):
+        preferred = t.root.id
     if ss.get("focus", 2) > 2 and ss.focus - 2 < len(ss.pages):
         preferred = ss.pages[ss.focus - 2]["root"]
 
@@ -142,6 +153,8 @@ def show_panorama(t, department_ids):
 
     def option(k):
         n = t.by[k]
+        if year(t) and n == t.root:
+            return "集团总览"
         if frequencies[n.label] == 1:
             return n.label
         return f"{n.label}　·　{t.paths[k].rsplit(' > ', 1)[0]}　({k})"
@@ -154,16 +167,24 @@ def show_panorama(t, department_ids):
         key="department_select",
         help="可输入名称搜索。选择上级部门时，图中包括下属部门、组别和人员。",
     )
-    page = panorama(t, selected)
+    if year(t) and selected == t.root.id:
+        full = st.checkbox("展开所有部门和人员", value=False, key="expand_group")
+        page = page_for(t, selected) if full else overview(t)
+    else:
+        page = page_for(t, selected)
     title = page["title"]
     width = 5760 if len(page["boxes"]) > 110 else 3840
     image = svg(page, width)
     _viewer(
         data={
             "title": title,
-            "caption": f"{t.by[selected].label}　·　在职 {page['staff']} 人",
+            "caption": (
+                f"{t.by[selected].label}　·　暂计 {page['hc']} HC"
+                if year(t)
+                else f"{t.by[selected].label}　·　在职 {page['staff']} 人"
+            ),
             "src": image_src(image),
-            "revision": ss.current + "_" + selected,
+            "revision": ss.current + "_" + selected + "_" + str(len(page["boxes"])),
             "width": width,
         },
         key="panorama_canvas",
@@ -186,7 +207,9 @@ def show_panorama(t, department_ids):
         width="stretch",
     )
     st.caption(
-        "双击放大，拖动查看。金色框为当前部门，浅绿色侧框为直属助理或秘书。人数含本部门和全部下属的在职人员。"
+        "双击放大，拖动查看。连线按年度部门路径绘制。浅绿色为招聘岗，浅黄色为人选、兼任或多岗待核。"
+        if year(t)
+        else "双击放大，拖动查看。金色框为当前部门，浅绿色侧框为直属助理或秘书。人数含本部门和全部下属的在职人员。"
     )
 
 
@@ -208,6 +231,9 @@ if "tree" not in ss:
                 else "正式版将加密保存到已配置的私有仓库。"
             )
         )
+    st.caption(
+        "支持 27年人员名册、2027年人员名册等年度工作表。同一文件含多个年份时，默认读取最新年度。"
+    )
     incoming = st.file_uploader(
         "选择人员名册、旧版名册或原路径版 Excel", type=["xlsx"], key="start_upload"
     )
@@ -236,6 +262,48 @@ if "tree" not in ss:
 v = ss.current
 t = ss.tree
 department_ids = {n.id: n for n in departments(t)}
+period = year(t)
+prefix = (
+    "科林集团_" + period + ("年" if period.isdigit() else "") if period else "科林集团"
+)
+
+
+def plan_info(tree):
+    metrics = counts(tree.rows)
+    st.write(
+        f"**{year(tree)} 组织规划**　{len(departments(tree))} 个一级部门，{metrics['记录']} 条记录"
+    )
+    for col, key, label in zip(
+        st.columns(5),
+        ["HC", "在职任职", "空缺", "人选待定", "兼任合计"],
+        ["暂计 HC", "在职任职", "招聘岗位", "人选待定", "兼任不占额外 HC"],
+    ):
+        col.metric(label, metrics[key])
+    if reference(tree):
+        st.caption(
+            "按一级、二级、三级部门绘图。组别和直属上级来自原名册，仅作核对。负责人按职务及部门内的汇报信息展示，请核实新任命。"
+        )
+    if metrics["多岗待核"] or metrics["兼任待核"]:
+        with st.expander("核对兼任和多岗安排"):
+            st.write(
+                "兼任待核暂不重复计编，多岗待核按每个岗位计编。人选待定每行计一个 HC。可在下载的九列表中修改状态后重新导入。"
+            )
+            st.dataframe(
+                [
+                    {
+                        "姓名": r.name,
+                        "部门": tree.paths[r.parent],
+                        "状态": r.state,
+                        "计入 HC": int(r.state == "多岗待核"),
+                    }
+                    for r in tree.rows
+                    if r.state in ("多岗待核", "兼任待核")
+                ],
+                hide_index=True,
+                width="stretch",
+            )
+
+
 with st.sidebar:
     st.markdown("### 科林集团")
     st.caption("当前数据版本")
@@ -243,7 +311,7 @@ with st.sidebar:
     st.download_button(
         "下载 Excel 名册",
         ss.x,
-        "科林集团人员名册_九列版.xlsx",
+        prefix + "人员名册_九列版.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         width="stretch",
         type="primary",
@@ -252,16 +320,20 @@ with st.sidebar:
     st.download_button(
         "下载全部部门全景 PPT",
         partial(department_deck, t),
-        "科林集团_各部门全景图.pptx",
+        prefix + "_各部门全景图.pptx",
         mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
         width="stretch",
         on_click="ignore",
     )
-    st.caption(f"共 {len(department_ids)} 页，每个部门或事业部一页。")
+    st.caption(
+        f"集团总览 1 页，部门全景 {len(department_ids)} 页。"
+        if period
+        else f"共 {len(department_ids)} 页，每个部门或事业部一页。"
+    )
     st.download_button(
         "下载分页明细 PPT",
         ss.p,
-        "科林集团组织架构图.pptx",
+        prefix + "组织架构图.pptx",
         mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
         width="stretch",
         on_click="ignore",
@@ -294,11 +366,16 @@ with st.sidebar:
 st.title("组织架构管理")
 if ss.get("example"):
     st.info("当前为虚构示例。请在「导入 Excel」中载入真实名册。")
-st.caption(
-    f"{len(t.rows)} 个组织与岗位节点　·　{len(department_ids)} 张全景图　·　{len(ss.pages) + 2} 页分页明细　·　按名册状态统计，组织行不计入人数"
-)
-for col, label in zip(st.columns(5), ["在职", "空缺", "待入职", "待离职", "组织"]):
-    col.metric("仅组织" if label == "组织" else label, t.counts[label])
+if period:
+    plan_info(t)
+else:
+    st.caption(
+        f"{len(t.rows)} 个组织与岗位节点　·　{len(department_ids)} 张全景图　·　{len(ss.pages) + 2} 页分页明细　·　按名册状态统计，组织行不计入人数"
+    )
+    for col, label in zip(
+        st.columns(5), [*ACTIVE, "空缺", "待入职", "待离职", "人选待定", "组织"]
+    ):
+        col.metric("仅组织" if label == "组织" else label, t.counts[label])
 if "alert" in ss:
     st.success(ss.pop("alert"))
 confirmation()
@@ -445,7 +522,7 @@ def handle():
         return
     if action == "离职":
         opts = [
-            r.id for r in t.rows if r.name == name and r.state in ("在职", "待离职")
+            r.id for r in t.rows if r.name == name and r.state in (*ACTIVE, "待离职")
         ]
         if ident:
             opts = [k for k in opts if k == ident]
@@ -474,7 +551,7 @@ def handle():
         role, place = "", ""
     else:
         known = [
-            r.id for r in t.rows if r.name == name and r.state in ("在职", "待离职")
+            r.id for r in t.rows if r.name == name and r.state in (*ACTIVE, "待离职")
         ]
         if known:
             st.warning("已存在同名在职记录。请确认不是重复登记。")
@@ -524,7 +601,11 @@ def handle():
         )
         if add:
             action = "新增"
-            opts = [r.id for r in t.rows if r.kind != "岗位" or t.kids[r.id]]
+            opts = [
+                r.id
+                for r in t.rows
+                if (r.kind != "岗位" or t.kids[r.id]) and (not period or r != t.root)
+            ]
             preferred = ident or hint
         else:
             candidates = pending or matches
@@ -532,7 +613,9 @@ def handle():
             if not opts:
                 st.warning("没有匹配的空缺。请核对编号，或选新增岗位。")
         target = st.selectbox(
-            "直属上级" if add else "选择岗位，可搜索部门、职务或编号",
+            ("所属部门或组" if period else "直属上级")
+            if add
+            else "选择岗位，可搜索部门、职务或编号",
             opts,
             index=opts.index(preferred) if preferred in opts else None,
             format_func=label,
@@ -606,11 +689,15 @@ with view:
         )
         st.image(image_src(svg(ss.pages[page - 2])), width="stretch")
         st.caption(
-            "浅绿色表示空缺，浅黄色表示待入职或待离职。括号数字沿用参考编制，金色框为本页上级。"
+            "浅绿色表示招聘岗，浅黄色表示兼任、多岗或人选待定。"
+            if period
+            else "浅绿色表示空缺，浅黄色表示待入职或待离职。括号数字沿用参考编制，金色框为本页上级。"
         )
 with find:
     q = st.text_input("按姓名、部门、地点或编号搜索").strip().lower()
-    states = st.multiselect("状态筛选", ["在职", "空缺", "待入职", "待离职", "组织"])
+    states = st.multiselect(
+        "状态筛选", [*ACTIVE, "空缺", "待入职", "待离职", "人选待定", "组织"]
+    )
     hits = [
         r
         for r in t.rows
@@ -636,18 +723,31 @@ with find:
     )
 with upload:
     st.markdown("#### 用 Excel 批量更新")
+    st.info(
+        "如文件中含年度名册，优先使用最新年份。上传后核对人数和部门路径，确认后才替换当前版本。"
+    )
     st.write(
-        "只需编辑「人员名册」的九列。新增人员在表尾填写。按一级部门、二级部门、三级部门、组别依次选择，不适用的层级留空。调岗时请清空原来下级部门和组别的内容后重新选择。"
+        "年度表可直接修改部门名称和路径。整组更名或调整归属时，请更新该组所有相关行。新名称不受旧下拉列表限制。"
+        if period
+        else "只需编辑「人员名册」的九列。新增人员在表尾填写。按一级部门、二级部门、三级部门、组别依次选择，不适用的层级留空。调岗时请清空原来下级部门和组别的内容后重新选择。"
     )
     st.caption(
-        "直属上级可单独填写。新增组别可在组别列输入以「组」结尾的名称。离职时保留原行，选「离职」移除人员，选「空缺」保留岗位。请保留隐藏的关联码和工作表。兼容六列、十列旧版名册和原路径版。"
+        "年度名册中，空缺与人选待定均占 HC。兼任不重复计编。请保留隐藏编号与工作表。"
+        if period
+        else "直属上级可单独填写。新增组别可在组别列输入以「组」结尾的名称。离职时保留原行，选「离职」移除人员，选「空缺」保留岗位。请保留隐藏的关联码和工作表。兼容六列、十列旧版名册和原路径版。"
     )
     up = st.file_uploader("上传 xlsx", type=["xlsx"], key="upload" + v)
     if up:
         try:
             other = read(up.getvalue())
-            chart(other)
-            diff = [k for k, r in other.by.items() if t.by.get(k) != r]
+            details(other)
+            if year(other):
+                plan_info(other)
+            diff = [
+                k
+                for k, r in other.by.items()
+                if t.by.get(k) != r or t.paths.get(k) != other.paths[k]
+            ]
             removed = set(t.by) - set(other.by)
             st.write(
                 f"导入后共 {len(other.rows)} 个节点，其中新增或修改 {len(diff)} 个，移除 {len(removed)} 个。"
@@ -657,7 +757,7 @@ with upload:
                 for k in diff
                 if k not in t.by and other.by[k].kind == "处/组"
             ]
-            if new_groups:
+            if new_groups and not year(other):
                 st.warning("请核对将要新增的组别，尤其是调岗时保留的旧组名。")
                 st.text("\n".join(new_groups))
             if diff or removed:

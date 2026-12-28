@@ -1,0 +1,207 @@
+"""Read annual planning rosters by their visible department paths."""
+
+from collections import Counter, defaultdict
+from dataclasses import replace
+import re
+from uuid import NAMESPACE_URL, uuid5
+
+SHEET = re.compile(r"^(?:20)?(\d{2})年(?:度)?人员名册$")
+ACTIVE = ("在职", "兼任待核", "多岗待核", "兼任")
+OPEN = ("空缺", "人选待定")
+MARK = "年度名册 "
+
+
+def year(t):
+    return t.root.note[len(MARK) :].split()[0] if t.root.note.startswith(MARK) else ""
+
+
+def reference(t):
+    return "组别参考" in t.root.note
+
+
+def counts(rows):
+    states = Counter(r.state for r in rows if r.kind == "岗位")
+    states["在职任职"] = sum(states[s] for s in ACTIVE)
+    states["兼任合计"] = states["兼任"] + states["兼任待核"]
+    states["HC"] = sum(
+        states[s] for s in ("在职", "多岗待核", "人选待定", "空缺", "待入职", "待离职")
+    )
+    states["记录"] = sum(1 for r in rows if r.kind == "岗位")
+    return states
+
+
+def read_plan(records, sheet, sheets):
+    from roster import STAFF_HEADER, Node, Tree, clean, manager_note, nid, nextid
+
+    it = records(sheet, 1, 10)
+    if [clean(x) for x in next(it, [])[:9]] != STAFF_HEADER[:9]:
+        raise ValueError(f"「{sheet}」请保留姓名至状态的九列表头和顺序。")
+    match = SHEET.fullmatch(sheet)
+    period = "20" + match[1] if match else "规划"
+    historical = "HC核对" in sheets
+    logs = list(records("变动记录", 2, 13)) if "变动记录" in sheets else []
+    structure = list(records("制图结构", 2, 9)) if "制图结构" in sheets else []
+    prior = {str(x[0]): x for x in structure}
+    saved = prior.get("ORG")
+    old_group = historical or bool(saved and "组别参考" in str(saved[5]))
+    root = Node(
+        "",
+        "",
+        "",
+        "组织",
+        "科林集团",
+        "",
+        "ORG",
+        "集团",
+        "",
+        MARK + period + (" 组别参考" if old_group else ""),
+    )
+    entries = [
+        [clean(x) for x in row[:10]] + [""] * max(0, 10 - len(row)) for row in it
+    ]
+    entries = [r for r in entries if any(r[:9])]
+    reserved = {r[9] for r in entries if r[9]}
+    num = max(
+        nextid([], logs),
+        max([int(k[1:]) + 1 for k in reserved if re.fullmatch(r"N\d+", k)] or [1]),
+    )
+    repeated = defaultdict(list)
+    for r in entries:
+        if r[9] and r[8] == "在职":
+            repeated[(r[0], r[9])].append(r)
+    rows = [root]
+    orgs = {}
+    used = {"ORG"}
+    for index, row in enumerate(entries, 2):
+        name, one, two, three, group, role, city, boss, state, key = row
+        if state == "离职":
+            continue
+        if not one:
+            raise ValueError(f"「{sheet}」第 {index} 条缺少一级部门。")
+        if three and not two:
+            raise ValueError(f"「{sheet}」第 {index} 条已填三级部门，请补充二级部门。")
+        path = [p for p in (one, two, three) if p]
+        if group and not old_group and group != path[-1]:
+            path.append(group)
+        parent = root.id
+        for level, label in enumerate(path):
+            if " > " in label or "|" in label:
+                raise ValueError(f"请去掉部门名「{label}」中的路径分隔符。")
+            token = (parent, label)
+            if token not in orgs:
+                uid = "D" + uuid5(NAMESPACE_URL, parent + "\n" + label).hex[:16]
+                orgs[token] = uid
+                used.add(uid)
+                rows.append(
+                    Node(
+                        "",
+                        "",
+                        "",
+                        "组织",
+                        label,
+                        parent,
+                        uid,
+                        "部门" if not level else "处/组",
+                    )
+                )
+            parent = orgs[token]
+        vacant = re.fullmatch(r"TBH(?:-P)?(?:[（(](.*?)[）)])?", name, re.I)
+        if vacant or (state == "空缺" and not name):
+            if vacant:
+                role = role or vacant[1] or ""
+            name = "TBH"
+            state = "空缺"
+        elif not name or state == "空缺":
+            raise ValueError(f"「{sheet}」第 {index} 条请核对姓名与空缺状态。")
+        elif "或" in name and (state in ("", "在职", "人选待定")):
+            state = "人选待定"
+        elif state == "在职" and len(repeated[(name, key)]) > 1:
+            if not historical:
+                raise ValueError(f"{key} 关联码重复，请将新增行的关联码留空。")
+            # One executive assignment plus regional responsibilities. Other
+            # same-source postings remain individually budgeted pending review.
+            main = [r for r in repeated[(name, key)] if not r[2] and not r[3]]
+            if len(main) == 1 and role == "总经理":
+                if row is not main[0]:
+                    state = "兼任待核"
+            else:
+                state = "多岗待核"
+        state = state or "在职"
+        if key and key in used and not historical:
+            raise ValueError(f"关联码 {key} 重复，请核对新增行。")
+        if not key or key in used:
+            while nid(num) in used or nid(num) in reserved:
+                num += 1
+            key = nid(num)
+            num += 1
+        used.add(key)
+        existing = prior.get(key)
+        note = clean(existing[5]) if saved and existing else ""
+        note = manager_note(note, boss, False)
+        label = role or ("招聘中" if state == "空缺" else "岗位待定")
+        rows.append(
+            Node(name, role, city, state, label, parent, key, "岗位", "", note, group)
+        )
+    if len(rows) == 1:
+        raise ValueError(f"「{sheet}」没有可制图的岗位。")
+    return Tree(rows, logs)
+
+
+def plan_data(t):
+    from roster import organization_paths, manager
+
+    paths = organization_paths(t)
+    people = []
+    structure = []
+    for n in t.rows:
+        job = n.kind == "岗位"
+        if job:
+            path = paths[n.parent]
+            group = n.group
+            if not reference(t) and len(path) > 1 and group == path[-1]:
+                # A group may sit directly below a first or second level department.
+                path = path[:-1]
+            fields = (path + ["", "", ""])[:3]
+            people.append(
+                [n.name, *fields, group, n.role, n.city, manager(n.note), n.state, n.id]
+            )
+        structure.append(
+            [
+                n.id,
+                n.parent,
+                n.label,
+                n.kind,
+                n.hc,
+                n.note,
+                "",
+                "",
+                "人员" if job else "组织",
+            ]
+        )
+    return people, structure, t.log
+
+
+def normalize(t):
+    """After a staff edit, remove empty paths and keep the workbook order stable."""
+    if not year(t):
+        return t
+    from roster import Tree, organization_paths
+
+    paths = organization_paths(t)
+    ordered = {t.root.id: t.root}
+    for n in t.rows:
+        if n.kind != "岗位":
+            continue
+        trail = []
+        key = n.parent
+        while key not in ordered:
+            trail.append(t.by[key])
+            key = t.by[key].parent
+        for p in reversed(trail):
+            ordered[p.id] = p
+        ordered[n.id] = replace(
+            n,
+            group=paths[n.parent][3] if len(paths[n.parent]) == 4 else n.group,
+            label=n.role or ("招聘中" if n.state == "空缺" else "岗位待定"),
+        )
+    return Tree(ordered.values(), t.log)
