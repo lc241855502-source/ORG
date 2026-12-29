@@ -65,6 +65,19 @@ def _measure(t, root):
 
     visit(root, 1)
 
+    # Line up comparable region lists under parallel functions when there
+    # is space for each region to occupy a separate column.
+    units = [c for c in branches[root.id] if c.kind != "岗位"]
+    regions = [c for unit in units for c in branches.get(unit.id, [])]
+    align = (
+        {unit.id for unit in units}
+        if len(units) >= 2
+        and 2 <= len(regions) <= 10
+        and all(c.kind == "处/组" for c in regions)
+        and all(branches.get(unit.id) for unit in units)
+        else set()
+    )
+
     def arrange(n, budget, top=False):
         children = branches.get(n.id, [])
         if not children:
@@ -108,7 +121,8 @@ def _measure(t, root):
         for b in blocks:
             # Keep peer departments aligned. Stack narrow subteams for deeper trees.
             if (
-                top
+                n.id in align
+                or top
                 and not flat
                 and (b.bands or b.node.kind != "岗位")
                 and len(blocks) <= 16

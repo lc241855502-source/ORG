@@ -14,6 +14,41 @@ def branch(t, key):
         yield from branch(t, child.id)
 
 
+def staffing(stats):
+    return f"{stats['实占']}人 · {stats['HC']} HC"
+
+
+def include_staffing(t, view, page):
+    """Count the original rows, including people merged into their unit's box."""
+    for box in page["boxes"]:
+        node = view.by[box["id"]]
+        if node.kind == "岗位":
+            continue
+        stats = counts(branch(t, node.id))
+        parts = [node.label]
+        if node.name:
+            role = (
+                node.state
+                if node.state in ("兼任", "兼任待核", "多岗待核")
+                else node.role
+            )
+            parts.append("  ".join(filter(None, (node.name, role))))
+        parts.append(staffing(stats))
+        w, h = box["w"], box["h"]
+        ceiling = h * 0.775 / len(parts)
+        box["tx"] = [
+            (
+                s,
+                round(
+                    min(11.5 if i == 0 else 10.4, ceiling, w * 0.93 / max(1, units(s))),
+                    2,
+                ),
+                i == 0,
+            )
+            for i, s in enumerate(parts)
+        ]
+
+
 def display_tree(t):
     """Combine a department with one locally supported lead in the drawing only."""
     leads = {}
@@ -99,13 +134,8 @@ def page_for(t, key, view=None):
         node = view.by[box["id"]]
         if node.state in ("人选待定", "兼任", "兼任待核", "多岗待核"):
             box["style"] = "pending"
-        if node.state in ("兼任", "兼任待核", "多岗待核") and node.kind != "岗位":
-            text = node.name + "  " + node.state
-            box["tx"] = [
-                box["tx"][0],
-                (text, min(10, box["w"] * 0.94 / units(text), box["h"] * 0.30), False),
-            ]
-    info = [f"暂计 {stats['HC']} HC", f"在职任职 {stats['在职任职']} 条"]
+    include_staffing(t, view, page)
+    info = [f"在岗 {stats['实占']} 人", f"编制 {stats['HC']} HC"]
     for field, lab in [
         ("空缺", "招聘"),
         ("人选待定", "人选待定"),
@@ -119,7 +149,7 @@ def page_for(t, key, view=None):
     page.update(
         tip="　".join(info),
         title=year(t) + "年 " + page["title"] if year(t).isdigit() else page["title"],
-        staff=stats["在职任职"],
+        staff=stats["实占"],
         hc=stats["HC"],
     )
     return page
@@ -149,7 +179,7 @@ def overview(t):
         164,
         56,
         "root",
-        [(root.label, 16), (f"暂计 {total['HC']} HC", 13)],
+        [(root.label, 16), (staffing(total), 13)],
     )
     pairs = min(3, ceil(len(units_list) / 2))
     rows = ceil(len(units_list) / (2 * pairs))
@@ -185,7 +215,7 @@ def overview(t):
                 )
                 parts = [
                     (unit.label, min(13, h * 0.22)),
-                    (f"{stats['HC']} HC", min(14, h * 0.23)),
+                    (staffing(stats), min(13, h * 0.23)),
                 ]
                 if extra:
                     parts.append((extra, min(10, h * 0.185)))
@@ -210,7 +240,7 @@ def overview(t):
         tip="　".join(fields),
         boxes=boxes,
         lines=lines,
-        staff=total["在职任职"],
+        staff=total["实占"],
         hc=total["HC"],
     )
 
@@ -226,8 +256,11 @@ def details(t):
     view = display_tree(t)
     pages = chart(view)
     for p in pages:
+        include_staffing(t, view, p)
         for b in p["boxes"]:
             if view.by[b["id"]].state in ("兼任待核", "多岗待核", "人选待定", "兼任"):
                 b["style"] = "pending"
-        p["tip"] = "按年度部门归属排列。浅绿色为招聘岗，浅黄色为兼任、多岗或人选待定。"
+        p["tip"] = (
+            "组织框显示在岗人数和编制。兼任只在主岗计入人数和编制，招聘及待定岗只计编制。"
+        )
     return pages

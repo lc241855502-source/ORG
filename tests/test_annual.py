@@ -91,3 +91,35 @@ class AnnualTest(unittest.TestCase):
         t = normalize(t)
         self.assertEqual(counts(t.rows)["HC"], 5)
         self.assertEqual(read(workbook(t)).rows, t.rows)
+
+    def test_staffing_in_all_views(self):
+        from annual_chart import details, page_for
+
+        t = read(demo_plan())
+        pages = annual_pages(t)
+        for p in pages + details(t) + [page_for(t, t.root.id)]:
+            for box in p["boxes"]:
+                node = t.by[box["id"]]
+                if node.kind != "岗位":
+                    label = box["tx"][-1][0] if p != pages[0] else box["tx"][1][0]
+                    self.assertRegex(label, r"^\d+人 · \d+ HC$")
+                    if node.label == "东区":
+                        self.assertEqual(label, "1人 · 2 HC")
+                    if node.label == "示例支持部":
+                        self.assertEqual(label, "0人 · 1 HC")
+        self.assertEqual((pages[0]["staff"], pages[0]["hc"]), (2, 4))
+
+    def test_main_and_copied_assignment_after_sort(self):
+        rows = [
+            STAFF_HEADER,
+            ["甲", "一部", "", "", "", "总经理", "", "", "兼任", "N0010"],
+            ["甲", "二部", "", "", "", "总经理", "", "", "在职", "N0010"],
+            ["甲", "三部", "", "", "", "工程师", "", "", "在职", "N0011"],
+        ]
+        t = read_plan(lambda *_: iter(rows), "27年人员名册", [])
+        self.assertEqual(t.by["N0010"].state, "在职")
+        self.assertEqual(counts(t.rows)["实占"], 2)
+        self.assertEqual(read(workbook(t)).rows, t.rows)
+        rows[1][8] = "在职"
+        with self.assertRaisesRegex(ValueError, "关联码重复"):
+            read_plan(lambda *_: iter(rows), "27年人员名册", [])

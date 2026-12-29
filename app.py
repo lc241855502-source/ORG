@@ -180,7 +180,7 @@ def show_panorama(t, department_ids):
         data={
             "title": title,
             "caption": (
-                f"{t.by[selected].label}　·　暂计 {page['hc']} HC"
+                f"{t.by[selected].label}　·　在岗 {page['staff']} 人　·　{page['hc']} HC"
                 if year(t)
                 else f"{t.by[selected].label}　·　在职 {page['staff']} 人"
             ),
@@ -208,7 +208,7 @@ def show_panorama(t, department_ids):
         width="stretch",
     )
     st.caption(
-        "双击放大，拖动查看。连线按年度部门路径绘制。浅绿色为招聘岗，浅黄色为人选、兼任或多岗待核。"
+        "组织框显示在岗人数和 HC，含全部下属。兼任只在主岗计数，招聘和待定岗只计 HC。双击可放大。"
         if year(t)
         else "双击放大，拖动查看。金色框为当前部门，浅绿色侧框为直属助理或秘书。人数含本部门和全部下属的在职人员。"
     )
@@ -216,7 +216,7 @@ def show_panorama(t, department_ids):
 
 # Streamlit Cloud can refresh the entry point before cached helpers.
 # Never fall back to a previous-year sheet during a rolling update.
-if not hasattr(roster, "read_plan"):
+if not hasattr(roster, "read_plan") or "实占" not in counts([]):
     st.warning(
         "名册模块正在更新，请稍后刷新。如仍看到此提示，请管理员在 Streamlit 中选择 Reboot app。"
     )
@@ -294,10 +294,13 @@ def plan_info(tree):
     )
     for col, key, label in zip(
         st.columns(5),
-        ["HC", "在职任职", "空缺", "人选待定", "兼任合计"],
-        ["暂计 HC", "在职任职", "招聘岗位", "人选待定", "兼任不占额外 HC"],
+        ["HC", "实占", "空缺", "人选待定", "兼任合计"],
+        ["暂计 HC", "在岗人数", "招聘岗位", "人选待定", "兼任不占额外 HC"],
     ):
         col.metric(label, metrics[key])
+    st.caption(
+        "在岗人数按占编岗位汇总，含待离职。兼任只计主岗，多岗待核暂分别占编。同名员工按独立岗位计算。"
+    )
     if reference(tree):
         st.caption(
             "按一级、二级、三级部门绘图。组别和直属上级来自原名册，仅作核对。负责人按职务及部门内的汇报信息展示，请核实新任命。"

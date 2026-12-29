@@ -20,12 +20,14 @@ def reference(t):
 
 
 def counts(rows):
+    rows = list(rows)
     states = Counter(r.state for r in rows if r.kind == "岗位")
     states["在职任职"] = sum(states[s] for s in ACTIVE)
     states["兼任合计"] = states["兼任"] + states["兼任待核"]
     states["HC"] = sum(
         states[s] for s in ("在职", "多岗待核", "人选待定", "空缺", "待入职", "待离职")
     )
+    states["实占"] = states["在职"] + states["待离职"] + states["多岗待核"]
     states["记录"] = sum(1 for r in rows if r.kind == "岗位")
     return states
 
@@ -60,7 +62,26 @@ def read_plan(records, sheet, sheets):
         [clean(x) for x in row[:10]] + [""] * max(0, 10 - len(row)) for row in it
     ]
     entries = [r for r in entries if any(r[:9])]
-    reserved = {r[9] for r in entries if r[9]}
+    # When a main post was copied, retain its key even if sorting placed
+    # the secondary assignment first. A name alone is never an identity.
+    copies = defaultdict(list)
+    for r in entries:
+        if r[9] and r[8] != "离职":
+            copies[r[9]].append(r)
+    original_keys = set(copies)
+    if not historical:
+        for group in copies.values():
+            primary = [r for r in group if r[8] not in ("兼任", "兼任待核")]
+            if (
+                len(group) > 1
+                and len(primary) == 1
+                and primary[0][8] in ("在职", "")
+                and len({r[0] for r in group}) == 1
+            ):
+                for r in group:
+                    if r is not primary[0]:
+                        r[9] = ""
+    reserved = original_keys | set(prior) | {r[9] for r in entries if r[9]}
     num = max(
         nextid([], logs),
         max([int(k[1:]) + 1 for k in reserved if re.fullmatch(r"N\d+", k)] or [1]),
@@ -117,7 +138,9 @@ def read_plan(records, sheet, sheets):
             state = "人选待定"
         elif state == "在职" and len(repeated[(name, key)]) > 1:
             if not historical:
-                raise ValueError(f"{key} 关联码重复，请将新增行的关联码留空。")
+                raise ValueError(
+                    f"{key} 关联码重复。兼任请只保留一个主岗，其他行状态选「兼任」。同名不同人请清空新增行的 J 列关联码。"
+                )
             # One executive assignment plus regional responsibilities. Other
             # same-source postings remain individually budgeted pending review.
             main = [r for r in repeated[(name, key)] if not r[2] and not r[3]]
