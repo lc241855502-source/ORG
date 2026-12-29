@@ -30,6 +30,64 @@ def raw(wb):
 
 
 class AnnualTest(unittest.TestCase):
+    def test_vacant_region_head_is_counted_once_and_remains_fillable(self):
+        from annual_chart import details, page_for
+
+        rows = [
+            STAFF_HEADER,
+            [
+                "TBH",
+                "示例部",
+                "一区",
+                "",
+                "",
+                "一区大区负责人",
+                "",
+                "",
+                "空缺",
+                "N0020",
+            ],
+        ]
+        rows.extend(
+            [
+                [
+                    f"员工{i}",
+                    "示例部",
+                    "一区",
+                    "",
+                    "",
+                    "销售经理",
+                    "",
+                    "TBH 一区",
+                    "在职",
+                    "",
+                ]
+                for i in range(5)
+            ]
+        )
+        rows.append(["TBH", "示例部", "二区", "", "", "专员", "", "", "空缺", "N0030"])
+        t = read_plan(lambda *_: iter(rows), "27年人员名册", [])
+        region = t.by["N0020"].parent
+        view = display_tree(t)
+        self.assertEqual(view.leads[region], "N0020")
+        self.assertIn("N0030", view.by)
+        self.assertEqual(len(view.kids[region]), 5)
+        single = page_for(t, region)
+        self.assertEqual(
+            (single["staff"], single["hc"], len(single["boxes"])), (5, 6, 6)
+        )
+        for page in [single, page_for(t, t.root.id), *annual_pages(t), *details(t)]:
+            for box in page["boxes"]:
+                self.assertNotEqual(box["id"], "N0020")
+                if box["id"] == region:
+                    self.assertEqual(
+                        [part[0] for part in box["tx"]], ["一区", "TBH", "5人 · 6 HC"]
+                    )
+        hired, _ = change(t, "入职", "新负责人", "N0020")
+        self.assertEqual(display_tree(hired).by[region].name, "新负责人")
+        filled = page_for(hired, region)
+        self.assertEqual((filled["staff"], filled["hc"]), (6, 6))
+
     def test_reference_and_distinct_slots(self):
         t = fixture()
         self.assertEqual(year(t), "2027")

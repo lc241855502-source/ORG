@@ -26,7 +26,10 @@ def include_staffing(t, view, page):
             continue
         stats = counts(branch(t, node.id))
         parts = [node.label]
-        if node.name:
+        if node.state == "空缺":
+            parts.append("TBH")
+            box["style"] = "vac"
+        elif node.name:
             role = (
                 node.state
                 if node.state in ("兼任", "兼任待核", "多岗待核")
@@ -56,9 +59,10 @@ def display_tree(t):
     for unit in t.rows:
         if unit.kind == "岗位":
             continue
-        jobs = [p for p in t.kids[unit.id] if p.kind == "岗位" and p.state in ACTIVE]
-        if not jobs:
+        posts = [p for p in t.kids[unit.id] if p.kind == "岗位"]
+        if not posts:
             continue
+        jobs = [p for p in posts if p.state in ACTIVE]
         reports = Counter(
             manager(r.note) for r in branch(t, unit.id) if r.kind == "岗位"
         )
@@ -74,7 +78,11 @@ def display_tree(t):
                 ]
                 if len(bosses) == 1:
                     nested[p.id] = bosses[0].id
-        heads = [p for p in jobs if p.role.endswith(("执行长", "总监", "区域负责人"))]
+        heads = [
+            p
+            for p in jobs
+            if p.role.endswith(("执行长", "总监", "区域负责人", "大区负责人"))
+        ]
         if not heads:
             heads = [
                 p
@@ -89,6 +97,14 @@ def display_tree(t):
             and any(c.kind != "岗位" for c in t.kids[unit.id])
         ):
             heads = jobs
+        # Keep the vacancy in the underlying roster for HC and future hiring.
+        # Only an unambiguous regional lead can occupy the region header.
+        if not heads:
+            heads = [
+                p
+                for p in posts
+                if p.state == "空缺" and p.role.endswith(("大区负责人", "区域负责人"))
+            ]
         if len(heads) == 1:
             leads[unit.id] = heads[0]
     omitted = {r.id for r in leads.values()}
