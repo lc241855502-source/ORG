@@ -2,6 +2,7 @@
 
 import hmac
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 
 import streamlit as st
@@ -25,11 +26,13 @@ def _settings():
     if config is None:
         return None
     if (
-        not all(
+        not isinstance(config, Mapping)
+        or not all(
             isinstance(config.get(k), str) and config[k].strip()
             for k in ("repo", "token", "password")
         )
-        or len(config["password"].strip()) < 12
+        or not 12 <= len(config["password"].strip()) <= 256
+        or len(config["password"]) > 256
     ):
         st.error(
             "云端配置不完整。请检查 Streamlit Secrets 的 roster_store 设置，口令至少 12 位。"
@@ -62,7 +65,7 @@ def _bridge_io(job):
     return reply.get("payload")
 
 
-def _open(blob, password, export):
+def _open(blob, password, export, *, migrate=False):
     key, stamp, data = unlock(blob, password)
     ss = st.session_state
     try:
@@ -77,9 +80,20 @@ def _open(blob, password, export):
     ss.tree = tree
     ss.x, ss.p, ss.pages = x, p, pages
     ss.example = False
+    if migrate:
+        # This is a preview. Only confirmation() may create the first cloud
+        # version, using the cloud key, never the old browser key.
+        ss.pop("migration_probe", None)
+        ss.pop("migration_blob", None)
+        ss.alert = (
+            "已读取原浏览器的名册，请核对后确认保存到云端。原浏览器的备份会保留。"
+        )
+        st.rerun()
     ss.vault_key = key
     ss.saved_blob = blob
-    ss.alert = "已载入上次确认的正式名册。"
+    ss.alert = (
+        "已读取云端正式名册。" if ss.mode != "browser" else "已载入上次确认的正式名册。"
+    )
     st.rerun()
 
 
@@ -87,7 +101,8 @@ def _login(config, export):
     ss = st.session_state
     st.title("科林集团组织架构管理")
     if config:
-        st.write("输入管理口令，读取私有仓库中的最新正式名册。")
+        st.write("云端加密名册")
+        st.caption("在任一电脑输入管理口令，读取最新正式名册。确认变动后自动同步。")
     else:
         st.write("此浏览器已有正式名册。输入保存时设置的口令，即可继续登记变动。")
     with st.form("unlock", clear_on_submit=True):
@@ -119,6 +134,46 @@ def _login(config, export):
     st.stop()
 
 
+def _first_cloud_import(export):
+    """Only reached after the cloud login found no remote snapshot."""
+    ss = st.session_state
+    st.title("首次启用云端加密保存")
+    st.info(
+        "云端还没有正式名册。请从原电脑读取，或导入最新的 Excel 备份。核对并确认前不会写入云端。"
+    )
+    if st.button("从本浏览器读取已保存的名册"):
+        ss.migration_probe = {"id": uuid.uuid4().hex, "op": "read"}
+        ss.pop("migration_blob", None)
+    if st.button("改用 Excel 备份导入"):
+        ss.pop("migration_blob", None)
+        ss.pop("migration_probe", None)
+        ss.import_excel = True
+        st.rerun()
+    if st.button("退出云端登录"):
+        ss.clear()
+        st.rerun()
+    if "migration_probe" in ss:
+        try:
+            ss.migration_blob = _bridge_io(ss.migration_probe)
+        except StoreError as exc:
+            st.error(str(exc))
+        del ss.migration_probe
+    if ss.get("migration_blob"):
+        with st.form("local_migration", clear_on_submit=True):
+            old = st.text_input("原浏览器名册口令", type="password", max_chars=256)
+            submit = st.form_submit_button("解锁并预览原名册", type="primary")
+        if submit:
+            try:
+                _open(ss.migration_blob, old, export, migrate=True)
+            except StoreError as exc:
+                st.error(str(exc))
+    elif "migration_blob" in ss:
+        st.warning(
+            "这个浏览器没有保存过正式名册。请在原电脑的原浏览器打开此网址，或选择 Excel 备份。"
+        )
+    st.stop()
+
+
 def start(export):
     ss = st.session_state
     config = _settings()
@@ -133,6 +188,8 @@ def start(export):
     if config:
         if not ss.get("cloud_ready"):
             _login(config, export)
+        if not ss.get("import_excel"):
+            _first_cloud_import(export)
         return
     if "saved_blob" not in ss:
         if "probe" not in ss:
@@ -180,6 +237,8 @@ def _finish(config):
         st.stop()
     ss.saved_blob = job["next"]
     ss.vault_key = pending["key"]
+    ss.pop("cloud_ready", None)
+    ss.pop("import_excel", None)
     apply(pending["values"])
     del ss.pending
     st.rerun()
@@ -235,7 +294,9 @@ def confirmation():
                     "设置名册口令（至少 12 位）", type="password", max_chars=256
                 )
                 repeat = b.text_input("再次输入口令", type="password", max_chars=256)
-            submit = st.form_submit_button("确认并保存第一版", type="primary")
+            submit = st.form_submit_button(
+                "确认并加密保存到云端" if cloud else "确认并保存第一版", type="primary"
+            )
         if submit:
             if cloud:
                 password = _settings()["password"]
@@ -245,6 +306,8 @@ def confirmation():
             values = {
                 "x": ss.x,
                 "current": ss.current,
-                "alert": "第一版已加密保存。以后解锁即可继续，确认的变动会自动保存。",
+                "alert": "云端第一版已加密保存。换电脑时打开同一网址，输入管理口令即可继续。"
+                if cloud
+                else "第一版已加密保存。以后解锁即可继续，确认的变动会自动保存。",
             }
             commit(values, Key.derive(password))

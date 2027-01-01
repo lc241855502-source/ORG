@@ -1,4 +1,4 @@
-# Regional lead vacancies in annual charts. Refresh Cloud's cached renderer.
+# Cloud roster migration. Reload persistence and the Streamlit entry point together.
 streamlit==1.53.1
 openpyxl==3.1.5
 lxml>=5.3,<7

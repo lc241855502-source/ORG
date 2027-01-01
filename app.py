@@ -230,16 +230,20 @@ if "tree" not in ss:
     )
     if ss.get("temporary"):
         st.warning("浏览器存储不可用，仅本次会话有效，请下载备份。")
-    else:
-        st.info("首次上传后请核对并确认第一版。以后解锁即可继续，无需重复上传。")
-        st.caption(
-            "文件由 Streamlit 服务器处理。"
-            + (
-                "正式版将加密保存在本浏览器，请勿使用无痕窗口。"
-                if ss.mode == "browser"
-                else "正式版将加密保存到已配置的私有仓库。"
-            )
+    elif ss.mode == "browser":
+        st.info(
+            "本机保存模式。当前浏览器没有找到已保存的名册。换过电脑或浏览器时，请先回到原浏览器检查。"
         )
+        st.caption(
+            "文件由 Streamlit 服务器处理。确认保存后仅在本浏览器可用。跨电脑同步需管理员先在 Streamlit Secrets 配置私有仓库。"
+        )
+    else:
+        st.info(
+            "已连接私有仓库。请上传最新 Excel，核对后点击「确认并加密保存到云端」。"
+        )
+        if st.button("返回云端迁移选项"):
+            ss.pop("import_excel", None)
+            st.rerun()
     st.caption(
         "支持 27年人员名册、2027年人员名册等年度工作表。同一文件含多个年份时，默认读取最新年度。"
     )
@@ -376,12 +380,16 @@ with st.sidebar:
     if "vault_key" in ss:
         st.success(
             "正式名册 · "
-            + ("本浏览器已加密保存" if ss.mode == "browser" else "已同步至私有仓库")
+            + ("本浏览器已加密保存" if ss.mode == "browser" else "云端已加密保存")
         )
         st.caption("请定期下载 Excel 备份。下载的文件未加密。")
     else:
         st.warning("尚未保存正式版，关闭前请确认或下载备份。")
-    if st.button("锁定并退出" if "vault_key" in ss else "结束并清空本次会话"):
+    if st.button(
+        "锁定并退出"
+        if "vault_key" in ss or ss.mode != "browser"
+        else "结束并清空本次会话"
+    ):
         ss.clear()
         st.rerun()
 
