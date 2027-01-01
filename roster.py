@@ -11,7 +11,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from lxml import etree as E
 from openpyxl import load_workbook
 
-from annual import SHEET, plan_data, read_plan, year
+from annual import EXT_HEADER, expanded, SHEET, plan_data, read_plan, year
 from changes import change as change, nextid, parse as parse
 
 BASE = Path(__file__).resolve().parent
@@ -37,6 +37,8 @@ class Node:
     hc: object = ""
     note: str = ""
     group: str = ""
+    territory: str = ""
+    repeated_levels: tuple = ()
 
     def asrow(self):
         return dict(zip(HEADER, astuple(self)))
@@ -82,11 +84,18 @@ class Tree:
             if r.state not in ["组织", "空缺"] and (not r.name or r.name in VAC):
                 raise ValueError(f"{r.id} 请检查姓名和状态。")
             if (
-                max(len(r.name), len(r.label), len(r.role), len(r.city), len(str(r.hc)))
+                max(
+                    len(r.name),
+                    len(r.territory),
+                    len(r.label),
+                    len(r.role),
+                    len(r.city),
+                    len(str(r.hc)),
+                )
                 > 40
             ):
                 raise ValueError(
-                    f"{r.id} 名称、职务、地点或编制过长，请将说明放到备注。"
+                    f"{r.id} 名称、角色、职务、地点或编制过长，请将说明放到备注。"
                 )
             self.by[r.id] = r
             self.kids[r.parent].append(r)
@@ -130,7 +139,9 @@ def read(data):
         or ("人员名册" in book and "制图结构" not in book)
         or (
             len(book.sheetnames) == 1
-            and next(records(book.sheetnames[0], 1, 9), []) == STAFF_HEADER[:9]
+            and set(STAFF_HEADER[:9]).issubset(
+                next(records(book.sheetnames[0], 1, 12), [])
+            )
         )
     ):
         try:
@@ -568,6 +579,7 @@ def workbook(t):
 
     ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
     period = year(t)
+    wide = expanded(t)
     data = plan_data(t) if period else simple_data(t)
     last = max(2, len(data[0]) + 1)
     ranges = {} if period else dropdowns(organization_fields(t))[1]
@@ -595,11 +607,41 @@ def workbook(t):
             elif path == "xl/tables/table1.xml":
                 doc = E.fromstring(body)
                 for tag in (doc, doc.find(ns + "autoFilter")):
-                    tag.set("ref", f"A1:J{last}")
+                    tag.set("ref", f"A1:{'L' if wide else 'J'}{last}")
+                if wide:
+                    columns = doc.find(ns + "tableColumns")
+                    columns.clear()
+                    columns.set("count", str(len(EXT_HEADER)))
+                    for number, label in enumerate(EXT_HEADER, 1):
+                        E.SubElement(
+                            columns, ns + "tableColumn", id=str(number), name=label
+                        )
             elif path.startswith("xl/worksheets/sheet") and path.endswith(".xml"):
                 idx = int(path[-5]) - 1
                 doc = E.fromstring(body)
                 grid = doc.find(ns + "sheetData")
+                if idx == 0 and wide:
+                    mapping = [0, 0, 1, 2, 3, 3, 4, 5, 6, 7, 8, 9]
+                    cols = doc.find(ns + "cols")
+                    widths = [21, 20, 15, 26, 23, 21, 20, 25, 17, 16, 16, 14]
+                    cols[:] = [deepcopy(cols[j]) for j in mapping]
+                    for j, col in enumerate(cols, 1):
+                        col.attrib.update(
+                            {"min": str(j), "max": str(j), "width": str(widths[j - 1])}
+                        )
+                    for row in grid:
+                        row[:] = [deepcopy(row[j]) for j in mapping]
+                    for j, c in enumerate(grid[0]):
+                        c.set("r", chr(65 + j) + "1")
+                        c.find(ns + "v").text = EXT_HEADER[j]
+                    pane = doc.find(".//" + ns + "pane")
+                    pane.attrib.update(
+                        {
+                            "xSplit": "2",
+                            "topLeftCell": "C2",
+                            "activePane": "bottomRight",
+                        }
+                    )
                 models = list(grid)[1:]
                 for row in models:
                     grid.remove(row)
@@ -609,6 +651,8 @@ def workbook(t):
                     if period:
                         for rule in list(rules):
                             if rule.get("sqref").startswith("I"):
+                                if wide:
+                                    rule.set("sqref", "K2:K10000")
                                 rule.find(
                                     ns + "formula1"
                                 ).text = '"在职,待入职,待离职,离职,空缺,人选待定,兼任,兼任待核,多岗待核"'
@@ -621,7 +665,7 @@ def workbook(t):
                                 rules.remove(rule)
                         rules.set("count", str(len(rules)))
                         for col in doc.find(ns + "cols"):
-                            if int(col.get("min")) in (1, 2, 3, 4, 9):
+                            if not wide and int(col.get("min")) in (1, 2, 3, 4, 9):
                                 col.set(
                                     "width", "25" if col.get("min") != "9" else "16"
                                 )
@@ -652,7 +696,7 @@ def workbook(t):
                     row = deepcopy(models[(i - 2) % 2 if idx == 0 else 0])
                     row.set("r", str(i))
                     for j, (cell, v) in enumerate(zip(row, vals)):
-                        if not idx and j == 8 and v != "在职":
+                        if not idx and j == (10 if wide else 8) and v != "在职":
                             cell.set("s", models[3 if v == "待入职" else 2][j].get("s"))
                         cell.set("r", chr(65 + j) + str(i))
                         for elm in list(cell):

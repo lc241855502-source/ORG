@@ -1,6 +1,7 @@
 """科林集团组织架构维护工具。启动命令见使用说明。"""
 
 import base64
+import re
 import hashlib
 import uuid
 from collections import Counter
@@ -14,7 +15,7 @@ import roster
 
 from changes import CANCEL, cancellation_targets, change, destinations, parse
 from chart import COLORS, ppt, units
-from annual import ACTIVE, counts, normalize, reference, year
+from annual import ACTIVE, counts, expanded, normalize, reference, year
 from annual_chart import annual_pages, details, overview, page_for
 from org_pptx import render_pptx
 from panorama import departments, panoramas
@@ -245,7 +246,7 @@ if "tree" not in ss:
             ss.pop("import_excel", None)
             st.rerun()
     st.caption(
-        "支持 27年人员名册、2027年人员名册等年度工作表。同一文件含多个年份时，默认读取最新年度。"
+        "支持九列名册及含四级部门、角色的年度名册。同一文件含多个年份时，默认读取最新年度。"
     )
     incoming = st.file_uploader(
         "选择人员名册、旧版名册或原路径版 Excel", type=["xlsx"], key="start_upload"
@@ -294,8 +295,12 @@ prefix = (
 def plan_info(tree):
     metrics = counts(tree.rows)
     st.write(
-        f"**{year(tree)} 组织规划**　{len(departments(tree))} 个一级部门，{metrics['记录']} 条记录"
+        f"**{year(tree)} 组织规划**　{len(departments(tree))} 个部门，{metrics['记录']} 条记录"
     )
+    if expanded(tree):
+        st.caption(
+            "部门按名册中首次出现的顺序排列。角色显示在姓名后，职务和工作地单独显示。"
+        )
     for col, key, label in zip(
         st.columns(5),
         ["HC", "实占", "空缺", "人选待定", "兼任合计"],
@@ -337,7 +342,8 @@ with st.sidebar:
     st.download_button(
         "下载 Excel 名册",
         ss.x,
-        prefix + "人员名册_九列版.xlsx",
+        prefix
+        + ("人员名册_四级角色版.xlsx" if expanded(t) else "人员名册_九列版.xlsx"),
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         width="stretch",
         type="primary",
@@ -416,7 +422,9 @@ edit, view, find, upload = st.tabs(["登记变动", "查看架构图", "查询�
 
 def label(k):
     r = t.by[k]
-    return "  ·  ".join(x for x in [k, t.paths[k], r.role, r.city, r.name] if x)
+    return "  ·  ".join(
+        x for x in [k, t.paths[k], r.role, r.city, r.name, r.territory] if x
+    )
 
 
 def cancel_form(text, uid):
@@ -550,6 +558,7 @@ def handle():
     if action == CANCEL:
         cancel_form(text, uid)
         return
+    territory = None
     if action == "离职":
         opts = [
             r.id for r in t.rows if r.name == name and r.state in (*ACTIVE, "待离职")
@@ -670,6 +679,14 @@ def handle():
             key=uid + target + action + "city",
             max_chars=40,
         ).strip()
+        if expanded(t):
+            match = re.search(r"角色(?:为|是)?[：:\s]*([^，,。\s]+)", text)
+            territory = st.text_input(
+                "角色（可选）",
+                match[1] if match else old.territory if old else "",
+                key=uid + target + action + "territory",
+                max_chars=40,
+            ).strip()
         if not role and (add or (old and old.kind == "岗位")):
             st.info("请补充职务后再确认。")
         st.info(
@@ -688,7 +705,9 @@ def handle():
         disabled=(action != "离职" and not role and (not old or old.kind == "岗位")),
     ):
         try:
-            updated, r = change(t, action, name, target, role, place, text, note)
+            updated, r = change(
+                t, action, name, target, role, place, text, note, territory=territory
+            )
             save(updated, v, f"{name} 的{action}已登记，岗位编号 {r.id}。", r.id)
         except ValueError as err:
             st.error(str(err))
@@ -724,7 +743,7 @@ with view:
             else "浅绿色表示空缺，浅黄色表示待入职或待离职。括号数字沿用参考编制，金色框为本页上级。"
         )
 with find:
-    q = st.text_input("按姓名、部门、地点或编号搜索").strip().lower()
+    q = st.text_input("按姓名、角色、部门、地点或编号搜索").strip().lower()
     states = st.multiselect(
         "状态筛选", [*ACTIVE, "空缺", "待入职", "待离职", "人选待定", "组织"]
     )
@@ -732,7 +751,8 @@ with find:
         r
         for r in t.rows
         if (not states or r.state in states)
-        and q in " ".join([r.name, r.id, r.city, r.role, t.paths[r.id]]).lower()
+        and q
+        in " ".join([r.name, r.territory, r.id, r.city, r.role, t.paths[r.id]]).lower()
     ]
     st.caption(f"找到 {len(hits)} 条记录")
     st.dataframe(
@@ -740,6 +760,7 @@ with find:
             {
                 "编号": r.id,
                 "姓名": r.name,
+                **({"角色": r.territory} if expanded(t) else {}),
                 "职务": r.role,
                 "状态": r.state,
                 "地点": r.city,
@@ -773,6 +794,11 @@ with upload:
             details(other)
             if year(other):
                 plan_info(other)
+                if expanded(other):
+                    st.caption(
+                        "部门出图顺序　"
+                        + " → ".join(n.label for n in departments(other))
+                    )
             diff = [
                 k
                 for k, r in other.by.items()
@@ -797,6 +823,14 @@ with upload:
                             "编号": k,
                             "原姓名": getattr(t.by.get(k), "name", ""),
                             "新姓名": getattr(other.by.get(k), "name", ""),
+                            **(
+                                {
+                                    "原角色": getattr(t.by.get(k), "territory", ""),
+                                    "新角色": getattr(other.by.get(k), "territory", ""),
+                                }
+                                if expanded(other) or expanded(t)
+                                else {}
+                            ),
                             "原路径": t.paths.get(k, ""),
                             "新路径": other.paths.get(k, ""),
                         }

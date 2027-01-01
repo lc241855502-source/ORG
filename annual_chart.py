@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from collections import Counter
-from annual import ACTIVE, counts, year
+from annual import ACTIVE, counts, expanded, year
 from chart import chart, units
 from panorama import panorama, departments
 from roster import Tree, manager
@@ -23,11 +23,41 @@ def include_staffing(t, view, page):
     for box in page["boxes"]:
         node = view.by[box["id"]]
         if node.kind == "岗位":
+            if expanded(t):
+                post = t.by[node.id]
+                line1 = " ".join(filter(None, [post.name, post.territory]))
+                line2 = "  ".join(filter(None, [post.role or post.label, post.city]))
+                parts = [line1, line2]
+                if post.state in (
+                    "人选待定",
+                    "兼任",
+                    "兼任待核",
+                    "多岗待核",
+                    "待入职",
+                    "待离职",
+                ):
+                    parts.append(post.state)
+                w, h = box["w"], box["h"]
+                box["tx"] = [
+                    (
+                        s,
+                        round(
+                            min(
+                                11.5 if i == 0 else 10.2,
+                                h * 0.76 / len(parts),
+                                0.927 * w / max(1, units(s)),
+                            ),
+                            2,
+                        ),
+                        i == 0,
+                    )
+                    for i, s in enumerate(parts)
+                ]
             continue
         stats = counts(branch(t, node.id))
         parts = [node.label]
         if node.state == "空缺":
-            parts.append("TBH")
+            parts.append(" ".join(filter(None, ["TBH", node.territory])))
             box["style"] = "vac"
         elif node.name:
             role = (
@@ -35,7 +65,10 @@ def include_staffing(t, view, page):
                 if node.state in ("兼任", "兼任待核", "多岗待核")
                 else node.role
             )
-            parts.append("  ".join(filter(None, (node.name, role))))
+            who = " ".join(filter(None, [node.name, node.territory]))
+            parts.append(
+                "  ".join(filter(None, (who, role, node.city if expanded(t) else "")))
+            )
         parts.append(staffing(stats))
         w, h = box["w"], box["h"]
         ceiling = h * 0.775 / len(parts)
@@ -82,7 +115,11 @@ def display_tree(t):
             p
             for p in jobs
             if p.role.endswith(("执行长", "总监", "区域负责人", "大区负责人"))
+            or (expanded(t) and p.role in ("营运长", "总经理"))
         ]
+        if expanded(t) and unit.label in ("CEO室", "总经理室"):
+            title = {"CEO室": "执行长", "总经理室": "总经理"}[unit.label]
+            heads = [p for p in jobs if p.role == title]
         if not heads:
             heads = [
                 p
@@ -115,7 +152,12 @@ def display_tree(t):
         if n.id in leads:
             head = leads[n.id]
             n = replace(
-                n, name=head.name, role=head.role, city=head.city, state=head.state
+                n,
+                name=head.name,
+                role=head.role,
+                city=head.city,
+                state=head.state,
+                territory=head.territory,
             )
         if n.id in nested and nested[n.id] not in omitted:
             n = replace(n, parent=nested[n.id])
@@ -171,12 +213,136 @@ def page_for(t, key, view=None):
     return page
 
 
+def office_overview(t, units_list):
+    """Keep the executive reporting chain and the workbook's first-occurrence order."""
+    from math import ceil
+
+    view = display_tree(t)
+    ceo = next(n for n in view.kids[t.root.id] if n.label == "CEO室")
+    gm = next(n for n in view.kids[ceo.id] if n.label == "总经理室")
+    peers = [n for n in view.kids[ceo.id] if n != gm]
+    aides = [n for n in view.kids[gm.id] if n.kind == "岗位"]
+    groups = [n for n in view.kids[gm.id] if n.kind != "岗位"]
+    # Unusual mixed hierarchies use the same layout engine as department pages.
+    if (
+        len(peers) > 6
+        or len(aides) > 2
+        or len(view.kids[t.root.id]) != 1
+        or not groups
+        or any(view.kids[n.id] for n in peers + aides if n.kind == "岗位")
+    ):
+        reduced = Tree(
+            [
+                n
+                for n in view.rows
+                if n.id in {t.root.id, ceo.id, gm.id}
+                or n.id in {e.id for e in units_list}
+                or n.parent in (ceo.id, gm.id, t.root.id)
+            ]
+        )
+        page = panorama(reduced, t.root.id)
+        boxes = page["boxes"]
+        lines = page["lines"]
+    else:
+        boxes, lines = [], []
+
+        def put(n, x, y, style, w=130, h=48):
+            boxes.append(dict(id=n.id, x=x - w / 2, y=y, w=w, h=h, style=style))
+
+        put(t.root, 480, 14, "root", 144, 42)
+        put(ceo, 480, 72, "major")
+        put(gm, 480, 152, "major")
+        lines.extend([(480, 56, 480, 72), (480, 120, 480, 152)])
+        left = ceil(len(peers) / 2)
+        step = min(166, 450 / (left + 0.45))
+        for i, n in enumerate(peers):
+            x = 480 + (i - left + (i >= left)) * step
+            put(n, x, 152, "job" if n.kind == "岗位" else "major", min(130, step * 0.9))
+            lines.extend([(480, 136, x, 136), (x, 136, x, 152)])
+        for i, n in enumerate(aides):
+            sign = 1 if i == 0 else -1
+            put(
+                n,
+                480 + sign * 172,
+                212,
+                "assistant" if n.role.endswith(("助理", "秘书")) else "job",
+                130,
+                40,
+            )
+            lines.append((480, 232, 480 + sign * 107, 232))
+        rail = 267 if aides else 231
+        lines.append((480, 200, 480, rail))
+        pairs = min(3, ceil(len(groups) / 2))
+        steps = ceil(len(groups) / (pairs * 2))
+        dy = min(100, (480 - rail - 9) / steps)
+        h = min(64, dy * 0.82)
+        anchors = [480 + (i - (pairs - 1) / 2) * 310 for i in range(pairs)]
+        lines.append((anchors[0], rail, anchors[-1], rail))
+        ends = {}
+        for j, n in enumerate(groups):
+            x = anchors[j // 2 % pairs]
+            sign = 1 if j % 2 else -1
+            mid = rail + 8 + (j // (pairs * 2) + 0.5) * dy
+            put(n, x + sign * 76, mid - h / 2, "major", 132, h)
+            lines.append((x, mid, x + sign * 10, mid))
+            ends[x] = mid
+        lines.extend((x, rail, x, mid) for x, mid in ends.items())
+    total = counts(t.rows)
+    page = dict(
+        root=t.root.id,
+        boxes=boxes,
+        lines=lines,
+        staff=total["实占"],
+        hc=total["HC"],
+        title=(year(t) + "年 " if year(t).isdigit() else "") + "集团组织架构",
+        tip=f"在岗 {total['实占']} 人　编制 {total['HC']} HC　招聘 {total['空缺']} 岗　人选待定 {total['人选待定']} 岗　兼任 {total['兼任合计']} 条不重复计编",
+    )
+    include_staffing(t, view, page)
+    for box in boxes:
+        if box["id"] == t.root.id:
+            box["tx"] = [(t.root.label, 15, True), (staffing(total), 12, False)]
+        elif box["id"] == ceo.id and box["h"] >= 48:
+            direct = counts(t.kids[ceo.id])
+            box["tx"] = [
+                (s, min(size, 10 if i == 0 else 9), bold)
+                for i, (s, size, bold) in enumerate(box["tx"][:-1])
+            ]
+            box["tx"].extend(
+                [
+                    (f"直属 {direct['在职任职']} 人 · {direct['HC']} HC", 9, False),
+                    ("含下属 " + staffing(counts(branch(t, ceo.id))), 9, False),
+                ]
+            )
+        elif (
+            view.by[box["id"]].state in ("兼任", "兼任待核", "多岗待核", "人选待定")
+            and view.by[box["id"]].kind == "岗位"
+        ):
+            box["style"] = "pending"
+        elif box["h"] >= 60:
+            box["tx"] = [
+                (
+                    s,
+                    round(
+                        min(
+                            13 if i == 0 else 11.6, box["w"] * 0.936 / max(1, units(s))
+                        ),
+                        2,
+                    ),
+                    bold,
+                )
+                for i, (s, _, bold) in enumerate(box["tx"])
+            ]
+    return page
+
+
 def overview(t):
     """Two columns hang from each independent vertical stem. No implied peer reporting."""
     from math import ceil
 
     root = t.root
     units_list = departments(t)
+    if expanded(t) and " CEO层级" in t.root.note:
+        return office_overview(t, units_list)
     total = counts(t.rows)
     boxes = []
     lines = []

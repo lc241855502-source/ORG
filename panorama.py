@@ -83,7 +83,7 @@ def _measure(t, root):
         if not children:
             return Block(n)
         side = []
-        if top:
+        if top or (n.label == "总经理室" and " CEO层级" in t.root.note):
             side = [r for r in children if _assistant(r) and not t.kids[r.id]][:2]
             children = [r for r in children if r not in side]
         head = 1.2 + len(side)
@@ -122,7 +122,7 @@ def _measure(t, root):
             # Keep peer departments aligned. Stack narrow subteams for deeper trees.
             if (
                 n.id in align
-                or top
+                or (top or (n.label == "总经理室" and " CEO层级" in t.root.note))
                 and not flat
                 and (b.bands or b.node.kind != "岗位")
                 and len(blocks) <= 16

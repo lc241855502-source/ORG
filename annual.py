@@ -11,6 +11,19 @@ OPEN = ("空缺", "人选待定")
 MARK = "年度名册 "
 
 
+EXT_HEADER = "姓名 角色 一级部门 二级部门 三级部门 四级部门 组别 职务 工作地 直属上级 状态 关联码".split()
+
+
+def expanded(t):
+    return " 四级" in t.root.note and bool(year(t))
+
+
+def visible_path(t, path):
+    if " CEO层级" in t.root.note and path[:2] == ["CEO室", "总经理室"]:
+        return path[1:]
+    return path
+
+
 def year(t):
     return t.root.note[len(MARK) :].split()[0] if t.root.note.startswith(MARK) else ""
 
@@ -35,9 +48,15 @@ def counts(rows):
 def read_plan(records, sheet, sheets):
     from roster import STAFF_HEADER, Node, Tree, clean, manager_note, nid, nextid
 
-    it = records(sheet, 1, 10)
-    if [clean(x) for x in next(it, [])[:9]] != STAFF_HEADER[:9]:
-        raise ValueError(f"「{sheet}」请保留姓名至状态的九列表头和顺序。")
+    it = records(sheet, 1, len(EXT_HEADER))
+    header = [clean(x) for x in next(it, [])]
+    wide = "四级部门" in header or "角色" in header
+    if any(header.count(k) != 1 for k in STAFF_HEADER[:9]) or any(
+        header.count(k) > 1 for k in ("四级部门", "角色", "关联码")
+    ):
+        raise ValueError(
+            f"「{sheet}」请核对姓名、各级部门、组别、职务、工作地、直属上级、状态和可选的角色、关联码表头。"
+        )
     match = SHEET.fullmatch(sheet)
     period = "20" + match[1] if match else "规划"
     historical = "HC核对" in sheets
@@ -46,6 +65,17 @@ def read_plan(records, sheet, sheets):
     prior = {str(x[0]): x for x in structure}
     saved = prior.get("ORG")
     old_group = historical or bool(saved and "组别参考" in str(saved[5]))
+    if wide:
+        old_group = False
+    entries = []
+    for row in it:
+        cells = dict(zip(header, row))
+        item = [clean(cells.get(k)) for k in [*STAFF_HEADER, "四级部门", "角色"]]
+        if any(item[:9]) or any(item[10:]):
+            entries.append(item)
+    offices = wide and {"CEO室", "总经理室"} <= {
+        r[1] for r in entries if r[8] != "离职"
+    }
     root = Node(
         "",
         "",
@@ -56,12 +86,12 @@ def read_plan(records, sheet, sheets):
         "ORG",
         "集团",
         "",
-        MARK + period + (" 组别参考" if old_group else ""),
+        MARK
+        + period
+        + (" 组别参考" if old_group else "")
+        + (" 四级" if wide else "")
+        + (" CEO层级" if offices else ""),
     )
-    entries = [
-        [clean(x) for x in row[:10]] + [""] * max(0, 10 - len(row)) for row in it
-    ]
-    entries = [r for r in entries if any(r[:9])]
     # When a main post was copied, retain its key even if sorting placed
     # the secondary assignment first. A name alone is never an identity.
     copies = defaultdict(list)
@@ -94,14 +124,32 @@ def read_plan(records, sheet, sheets):
     orgs = {}
     used = {"ORG"}
     for index, row in enumerate(entries, 2):
-        name, one, two, three, group, role, city, boss, state, key = row
+        name, one, two, three, group, role, city, boss, state, key, four, territory = (
+            row
+        )
         if state == "离职":
             continue
         if not one:
             raise ValueError(f"「{sheet}」第 {index} 条缺少一级部门。")
         if three and not two:
             raise ValueError(f"「{sheet}」第 {index} 条已填三级部门，请补充二级部门。")
-        path = [p for p in (one, two, three) if p]
+        if four and not three:
+            raise ValueError(f"「{sheet}」第 {index} 条已填四级部门，请补充三级部门。")
+        path = ["CEO室"] if offices and one == "总经理室" else []
+        # Keep repeated labels in Excel but draw just one organizational box.
+        repeated_levels = []
+        for idx, part in enumerate((one, two, three, four)):
+            if not part:
+                continue
+            if wide and path and path[-1] == part:
+                repeated_levels.append(idx)
+            else:
+                path.append(part)
+        business_level = (
+            (2 if path[:2] == ["CEO室", "总经理室"] else 1)
+            if offices and path[0] == "CEO室"
+            else 0
+        )
         if group and not old_group and group != path[-1]:
             path.append(group)
         parent = root.id
@@ -122,7 +170,7 @@ def read_plan(records, sheet, sheets):
                         label,
                         parent,
                         uid,
-                        "部门" if not level else "处/组",
+                        "部门" if level == business_level else "处/组",
                     )
                 )
             parent = orgs[token]
@@ -139,7 +187,7 @@ def read_plan(records, sheet, sheets):
         elif state == "在职" and len(repeated[(name, key)]) > 1:
             if not historical:
                 raise ValueError(
-                    f"{key} 关联码重复。兼任请只保留一个主岗，其他行状态选「兼任」。同名不同人请清空新增行的 J 列关联码。"
+                    f"{key} 关联码重复。兼任请只保留一个主岗，其他行状态选「兼任」。同名不同人请清空新增行的关联码。"
                 )
             # One executive assignment plus regional responsibilities. Other
             # same-source postings remain individually budgeted pending review.
@@ -163,7 +211,21 @@ def read_plan(records, sheet, sheets):
         note = manager_note(note, boss, False)
         label = role or ("招聘中" if state == "空缺" else "岗位待定")
         rows.append(
-            Node(name, role, city, state, label, parent, key, "岗位", "", note, group)
+            Node(
+                name,
+                role,
+                city,
+                state,
+                label,
+                parent,
+                key,
+                "岗位",
+                "",
+                note,
+                group,
+                territory,
+                tuple(repeated_levels),
+            )
         )
     if len(rows) == 1:
         raise ValueError(f"「{sheet}」没有可制图的岗位。")
@@ -179,12 +241,20 @@ def plan_data(t):
     for n in t.rows:
         job = n.kind == "岗位"
         if job:
-            path = paths[n.parent]
+            path = visible_path(t, paths[n.parent])
             group = n.group
             if not reference(t) and len(path) > 1 and group == path[-1]:
                 # A group may sit directly below a first or second level department.
                 path = path[:-1]
-            fields = (path + ["", "", ""])[:3]
+            path = path.copy()
+            for level in n.repeated_levels:
+                path.insert(level, path[level - 1])
+            limit = 4 if expanded(t) else 3
+            if len(path) > limit:
+                raise ValueError(f"{n.id} 超出部门层级，请核对组别。")
+            fields = path + [""] * (limit - len(path))
+            if expanded(t):
+                fields.insert(0, n.territory)
             people.append(
                 [n.name, *fields, group, n.role, n.city, manager(n.note), n.state, n.id]
             )
@@ -211,6 +281,11 @@ def normalize(t):
     from roster import Tree, organization_paths
 
     paths = organization_paths(t)
+    group_ids = {
+        n.parent
+        for n in t.rows
+        if n.kind == "岗位" and n.group and n.group == t.by[n.parent].label
+    }
     ordered = {t.root.id: t.root}
     for n in t.rows:
         if n.kind != "岗位":
@@ -224,7 +299,10 @@ def normalize(t):
             ordered[p.id] = p
         ordered[n.id] = replace(
             n,
-            group=paths[n.parent][3] if len(paths[n.parent]) == 4 else n.group,
+            group=paths[n.parent][-1]
+            if n.parent in group_ids
+            or len(visible_path(t, paths[n.parent])) > (4 if expanded(t) else 3)
+            else n.group,
             label=n.role or ("招聘中" if n.state == "空缺" else "岗位待定"),
         )
     return Tree(ordered.values(), t.log)

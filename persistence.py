@@ -102,7 +102,9 @@ def _login(config, export):
     st.title("科林集团组织架构管理")
     if config:
         st.write("云端加密名册")
-        st.caption("在任一电脑输入管理口令，读取最新正式名册。确认变动后自动同步。")
+        st.caption(
+            "在任一电脑输入管理口令，读取最新正式名册。支持四级部门和角色，确认变动后自动同步。"
+        )
     else:
         st.write("此浏览器已有正式名册。输入保存时设置的口令，即可继续登记变动。")
     with st.form("unlock", clear_on_submit=True):

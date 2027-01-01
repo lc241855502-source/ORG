@@ -281,7 +281,17 @@ def parse(text, t):
 
 
 def change(
-    t, action, name, target, role="", city="", text="", note=None, *, reassign_to=""
+    t,
+    action,
+    name,
+    target,
+    role="",
+    city="",
+    text="",
+    note=None,
+    *,
+    reassign_to="",
+    territory=None,
 ):
     from roster import Node, Tree, clear_departures, manager, manager_note, nid
 
@@ -330,6 +340,8 @@ def change(
                 city=city or old.city,
                 note="",
             )
+    if territory is not None and action != "离职":
+        new = replace(new, territory=territory)
     if note is not None:
         new = replace(new, note=note)
     if action == "新增" and not manager(new.note):
