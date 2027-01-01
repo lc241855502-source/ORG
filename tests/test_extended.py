@@ -76,6 +76,19 @@ def example(roles=True):
 
 
 class ExtendedRoster(TestCase):
+    def test_coo_status_is_hidden_only_on_group_overview(self):
+        t = example()
+        coo = next(n for n in t.rows if n.state == "兼任")
+        overview = annual_pages(t)[0]
+        front = next(b for b in overview["boxes"] if b["id"] == coo.id)
+        self.assertEqual(front["style"], "job")
+        self.assertEqual([line[0] for line in front["tx"]], ["示例乙", "营运长  甲城"])
+        office = page_for(t, coo.parent)
+        detail = next(b for b in office["boxes"] if b["id"] == coo.id)
+        self.assertEqual(detail["tx"][-1][0], "兼任")
+        self.assertEqual(read(workbook(t)).by[coo.id].state, "兼任")
+        self.assertEqual(overview["hc"], 5)
+
     def test_import_order_and_roles(self):
         t = example()
         self.assertEqual(

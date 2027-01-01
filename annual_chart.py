@@ -299,6 +299,18 @@ def office_overview(t, units_list):
     )
     include_staffing(t, view, page)
     for box in boxes:
+        post = t.by[box["id"]]
+        # Show the CEO office's COO as a regular executive only on the overview.
+        # Keep the assignment status for counting, exports and all detail views.
+        if (
+            post.parent == ceo.id
+            and post.kind == "岗位"
+            and post.role == "营运长"
+            and post.state == "兼任"
+        ):
+            box["style"] = "job"
+            box["tx"] = box["tx"][:2]
+            continue
         if box["id"] == t.root.id:
             box["tx"] = [(t.root.label, 15, True), (staffing(total), 12, False)]
         elif box["id"] == ceo.id and box["h"] >= 48:

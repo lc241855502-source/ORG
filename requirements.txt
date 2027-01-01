@@ -1,4 +1,4 @@
-# Reload annual roster, chart and UI modules together for four-level sales roles.
+# Reload the annual overview and Streamlit UI together for executive display changes.
 streamlit==1.53.1
 openpyxl==3.1.5
 lxml>=5.3,<7
